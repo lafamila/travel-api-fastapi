@@ -8,3 +8,5 @@ venv/
 .env
 .omc/
 .DS_Store
+.build-artifacts-state.json
+.build-artifacts-staging/

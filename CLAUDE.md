@@ -132,3 +132,13 @@ docker run --rm --env-file .env travel-api-fastapi python -m src.import_worker
 - travel web은 이 API를 same-origin `/api` 또는 local `http://localhost:8010/api`로 직접 호출하고 cookie 요청에 credentials를 포함해야 한다. beer-house BFF proxy 계약은 더 이상 사용하지 않는다.
 - `.idea/` 에 repo execution plan 이 들어올 수 있다. 새 계획도 `/idea-new` 후 `/idea-build` 로 이쪽 `.idea/` 에 누적된다.
 - 도메인 모델/엔드포인트가 잡히면 이 가이드에 ENDPOINTS 표를 추가하세요 (todo-api-fastapi/CLAUDE.md 참조).
+
+## Build Artifact Retention
+
+워크스페이스 `../CLAUDE.md`의 **원칙 25**를 따르며, 이 레포의 canonical 산출물 목록은 [`.build-artifacts.json`](./.build-artifacts.json)이다.
+
+- 기본 동작은 `$build-artifacts list`이며, 빌드와 정리는 명시적으로 `$build-artifacts build`, `$build-artifacts clean`을 사용한다. 파일 mtime만으로 빌드 성공을 추정하지 않는다.
+- 직전 성공 산출물은 다음 빌드와 산출물 검증이 모두 성공할 때까지 유지한다. 성공 후 같은 group에서 대체된 이전 산출물만 삭제하며, 실패하면 staging을 정리하고 직전 성공 상태로 복구한다.
+- platform/architecture/dev-prod/format variant와 `.app`/`.zip`/`.dmg`/symbols 같은 보완 형식은 각각 보존한다.
+- 소스, assets, DB/data, secrets, dependencies, cache, 실행 중인 산출물과 설치본은 정리 대상이 아니다.
+- 현재 Docker 빌드는 checkout 밖의 Docker image만 만들고 repo-local 배포 파일을 만들지 않으므로 manifest의 `groups`는 비어 있다. import output과 media는 data이므로 포함하지 않는다.
