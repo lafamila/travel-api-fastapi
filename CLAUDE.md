@@ -73,7 +73,7 @@ requirements.txt
 | Router | Routes |
 |--------|--------|
 | `session.py` (`/api/session`) | `POST /oidc/start`, `GET /oidc/callback`, `GET /me`, `POST /logout`, `POST /service-application` |
-| `places.py` (`/api/places`) | `GET/POST /api/places`, `GET /api/places/deleted`, `GET/PUT/DELETE /api/places/{place_id}`, `POST /api/places/{place_id}/restore`, admin-only `POST /api/places/resolve-map-link`, compatibility `POST /api/places/resolve-google-link`, `POST /api/places/{place_id}/reviews` |
+| `places.py` (`/api/places`) | authenticated explicit-submit `GET /api/places/discover`, `GET/POST /api/places`, `GET /api/places/deleted`, `GET/PUT/DELETE /api/places/{place_id}`, `POST /api/places/{place_id}/restore`, admin-only `POST /api/places/resolve-map-link`, compatibility `POST /api/places/resolve-google-link`, `POST /api/places/{place_id}/reviews` |
 | `courses.py` (`/api/courses`) | `GET/POST /api/courses`, `GET/DELETE /api/courses/{course_id}`, `POST /api/courses/export`, `POST /api/courses/import` |
 | `friends.py` (`/api/friends`) | `GET /search`, `POST /requests`, `GET /requests/incoming`, `GET /requests/outgoing`, `POST /requests/{id}/accept`, `POST /requests/{id}/reject`, `GET /api/friends`, `DELETE /api/friends/{account_id}` |
 | `uploads.py` (`/api/uploads`) | `POST /api/uploads` |
@@ -112,6 +112,8 @@ docker run --rm --env-file .env travel-api-fastapi python -m src.import_worker
 - `TRAVEL_ALLOWED_ORIGINS`, `TRAVEL_WEB_BASE_URL`, `TRAVEL_OIDC_*`, `TRAVEL_SESSION_COOKIE_*`, `TRAVEL_SESSION_MAX_AGE_SECONDS`
 - `AUTH_SERVICE_KEY_ID`, `AUTH_SERVICE_SECRET` — auth internal `account.search`, `permission.read` credential. legacy migration과 친구 검색, 신청 상태 확인에 필요.
 - `TRAVEL_LEGACY_OWNER_LOGIN_ID` — legacy row owner exact-match login id (기본 `lafamila`).
+- `TRAVEL_PLACE_DISCOVERY_URL`, `TRAVEL_PLACE_DISCOVERY_USER_AGENT`, `TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS`, `TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT` — Photon-compatible worldwide explicit-submit search. Public demo 기본값은 소규모 사용 전용이며 무가용성/스로틀 가능.
+- `TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS`, `TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES`, `TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE`, `TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE` — 프로세스 로컬 fair-use cache/rate bound.
 - `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME` — shared root MySQL/MariaDB 또는 외부 운영 DB. 로컬 기본 DB 이름은 `travelnote`.
 - `STORAGE_BACKEND` — `localstack`(dev) 또는 `r2`(prod). provider 동작을 명시적으로 분리한다.
 - `S3_ENDPOINT_URL`, `S3_BUCKET_NAME`, `S3_REGION`, `S3_AUTO_CREATE_BUCKET`, `S3_SIGNED_URL_TTL_SECONDS`

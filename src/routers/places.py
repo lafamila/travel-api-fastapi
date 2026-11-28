@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import logging
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from ..auth_utils import get_current_user, require_admin
 from ..connectors import get_db_connection
 from ..schemas import (
     GoogleMapsLinkResolution,
     MapLinkResolution,
+    PlaceDiscoveryResult,
     ResolveGoogleMapsLinkRequest,
     ResolveMapLinkRequest,
     TravelPlace,
@@ -33,6 +35,12 @@ from ..services.place_links import (
     PlaceLinkResult,
     detect_map_provider,
     resolve_place_link as resolve_supported_place_link,
+)
+from ..services.place_discovery import (
+    PlaceDiscoveryRateLimitError,
+    PlaceDiscoveryTimeoutError,
+    PlaceDiscoveryUnavailableError,
+    get_place_discovery_service,
 )
 from ..services.storage import is_managed_object_url
 from ..utils import dump_json, generate_id, parse_json_list, to_mysql_datetime
@@ -250,6 +258,49 @@ async def get_places(
                 )
                 for row in rows
             ]
+
+
+@router.get("/discover", response_model=list[PlaceDiscoveryResult])
+async def discover_places(
+    q: Annotated[str, Query(min_length=2, max_length=120)],
+    lat: Annotated[float | None, Query(ge=-90, le=90)] = None,
+    lng: Annotated[float | None, Query(ge=-180, le=180)] = None,
+    user: dict = Depends(get_current_user),
+):
+    if any(ord(character) < 32 or ord(character) == 127 for character in q):
+        raise HTTPException(status_code=422, detail="q contains unsupported characters")
+    query = " ".join(q.split())
+    if len(query) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="q must contain at least 2 characters",
+        )
+    if (lat is None) != (lng is None):
+        raise HTTPException(
+            status_code=422,
+            detail="lat and lng must be provided together",
+        )
+    try:
+        return await get_place_discovery_service().discover(
+            query=query,
+            requester_id=str(user["account_id"]),
+            latitude=lat,
+            longitude=lng,
+        )
+    except PlaceDiscoveryRateLimitError as error:
+        raise HTTPException(
+            status_code=429,
+            detail=str(error),
+            headers={"Retry-After": "60"},
+        ) from error
+    except PlaceDiscoveryTimeoutError as error:
+        raise HTTPException(status_code=504, detail=str(error)) from error
+    except PlaceDiscoveryUnavailableError as error:
+        logger.warning("place discovery failed: %s", error)
+        raise HTTPException(
+            status_code=502,
+            detail="Place discovery is temporarily unavailable",
+        ) from error
 
 
 @router.post("", response_model=TravelPlace, status_code=status.HTTP_201_CREATED)

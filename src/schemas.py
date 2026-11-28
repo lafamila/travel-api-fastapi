@@ -135,6 +135,15 @@ class GoogleMapsLinkResolution(BaseModel):
     primaryType: str | None = None
 
 
+class PlaceDiscoveryResult(BaseModel):
+    id: str
+    name: str
+    address: str | None
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    primaryType: str | None = None
+
+
 class TripWindow(BaseModel):
     startAt: str
     endAt: str

@@ -69,6 +69,46 @@ TRAVEL_ENABLE_PLAYWRIGHT_FALLBACK = _get_bool(
     "TRAVEL_ENABLE_PLAYWRIGHT_FALLBACK", False
 )
 
+# Global place discovery. The default is Photon's best-effort public demo;
+# deployments can point this at a private Photon-compatible /api endpoint.
+TRAVEL_PLACE_DISCOVERY_URL = os.getenv(
+    "TRAVEL_PLACE_DISCOVERY_URL", "https://photon.komoot.io/api"
+).strip()
+TRAVEL_PLACE_DISCOVERY_USER_AGENT = os.getenv(
+    "TRAVEL_PLACE_DISCOVERY_USER_AGENT",
+    "teddy-travel/1.0 (https://map.lafamila.xyz)",
+).strip()
+TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS = max(
+    0.5,
+    min(10.0, float(os.getenv("TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS", "3"))),
+)
+TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT = max(
+    1,
+    min(10, int(os.getenv("TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT", "6"))),
+)
+TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS = max(
+    0,
+    min(86400, int(os.getenv("TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS", "900"))),
+)
+TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES = max(
+    1,
+    min(4096, int(os.getenv("TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES", "256"))),
+)
+TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE = max(
+    1,
+    min(
+        120,
+        int(os.getenv("TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE", "12")),
+    ),
+)
+TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE = max(
+    1,
+    min(
+        120,
+        int(os.getenv("TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE", "30")),
+    ),
+)
+
 # Photo import playground. Local imports are disabled unless both roots are set.
 TRAVEL_IMPORT_LOCAL_ROOT = os.getenv("TRAVEL_IMPORT_LOCAL_ROOT", "").strip()
 TRAVEL_IMPORT_OUTPUT_ROOT = os.getenv("TRAVEL_IMPORT_OUTPUT_ROOT", "").strip()

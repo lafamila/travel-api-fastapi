@@ -17,9 +17,9 @@ https://map.lafamila.xyz
 The commands below assume these source directories on the NAS:
 
 ```text
-/volume1/www/travel-api-fastapi
-/volume1/www/travel-web-next
-/volume1/www/travel-gateway-nginx
+/volume1/www/_System/travel-api-fastapi
+/volume1/www/_System/travel-web-next
+/volume1/www/_System/travel-gateway-nginx
 ```
 
 ## Prerequisites
@@ -57,6 +57,14 @@ TRAVEL_SESSION_COOKIE_SECURE=true
 TRAVEL_SESSION_COOKIE_SAMESITE=lax
 TRAVEL_SESSION_COOKIE_DOMAIN=
 TRAVEL_ENABLE_PLAYWRIGHT_FALLBACK=false
+TRAVEL_PLACE_DISCOVERY_URL=https://photon.komoot.io/api
+TRAVEL_PLACE_DISCOVERY_USER_AGENT=teddy-travel/1.0 (https://map.lafamila.xyz)
+TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS=3
+TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT=6
+TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS=900
+TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES=256
+TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE=12
+TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE=30
 
 TRAVEL_IMPORT_LOCAL_ROOT=
 TRAVEL_IMPORT_OUTPUT_ROOT=
@@ -84,6 +92,10 @@ TRAVEL_MEDIA_TEMPORARY_TTL_HOURS=24
 
 Keep `TRAVEL_OIDC_CLIENT_SECRET`, `AUTH_SERVICE_KEY_ID`, and
 `AUTH_SERVICE_SECRET` in `.env` and never put their values in this document.
+The default place-discovery URL is Photon's best-effort public demo and may be
+throttled or unavailable. The listed cache and rate bounds are appropriate for
+this small personal deployment; use a private Photon-compatible endpoint before
+raising them or depending on production-grade availability.
 The R2 secret access key is also server-only and is displayed only once when
 the Cloudflare token is created.
 
@@ -101,7 +113,7 @@ docker run --rm \
 Build the API image.
 
 ```bash
-cd /volume1/www/travel-api-fastapi
+cd /volume1/www/_System/travel-api-fastapi
 docker build -t travel-api-fastapi:latest .
 ```
 
@@ -109,7 +121,7 @@ Build the web image with the same-origin API path embedded in the client
 bundle.
 
 ```bash
-cd /volume1/www/travel-web-next
+cd /volume1/www/_System/travel-web-next
 docker build \
   --build-arg NEXT_PUBLIC_API_URL=/api \
   -t travel-web-next:latest .
@@ -128,7 +140,7 @@ docker run -d \
   --restart unless-stopped \
   --network teddy-infra \
   --add-host host.docker.internal:host-gateway \
-  --env-file /volume1/www/travel-api-fastapi/.env \
+  --env-file /volume1/www/_System/travel-api-fastapi/.env \
   travel-api-fastapi:latest
 ```
 
@@ -144,7 +156,7 @@ docker run -d \
   --restart unless-stopped \
   --network teddy-infra \
   --add-host host.docker.internal:host-gateway \
-  --env-file /volume1/www/travel-api-fastapi/.env \
+  --env-file /volume1/www/_System/travel-api-fastapi/.env \
   travel-api-fastapi:latest \
   python -m src.import_worker
 ```
@@ -176,9 +188,9 @@ docker logs --tail 100 travel-import-worker
 Create the gateway configuration.
 
 ```bash
-mkdir -p /volume1/www/travel-gateway-nginx
+mkdir -p /volume1/www/_System/travel-gateway-nginx
 
-cat > /volume1/www/travel-gateway-nginx/default.conf <<'EOF'
+cat > /volume1/www/_System/travel-gateway-nginx/default.conf <<'EOF'
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -219,7 +231,7 @@ Validate the configuration before replacing the running gateway.
 docker run --rm \
   --entrypoint nginx \
   --network teddy-infra \
-  -v /volume1/www/travel-gateway-nginx/default.conf:/etc/nginx/conf.d/default.conf:ro \
+  -v /volume1/www/_System/travel-gateway-nginx/default.conf:/etc/nginx/conf.d/default.conf:ro \
   nginx:1.27-alpine \
   -t
 ```
@@ -236,7 +248,7 @@ docker run -d \
   --network teddy-infra \
   --entrypoint nginx \
   -p 127.0.0.1:18043:80 \
-  -v /volume1/www/travel-gateway-nginx/default.conf:/etc/nginx/conf.d/default.conf:ro \
+  -v /volume1/www/_System/travel-gateway-nginx/default.conf:/etc/nginx/conf.d/default.conf:ro \
   nginx:1.27-alpine \
   -g 'daemon off;'
 ```

@@ -48,6 +48,22 @@ courses have no account metadata, the API searches auth for the exact
 missing or non-unique exact account match fails startup instead of assigning
 legacy data to the wrong owner.
 
+## Global place discovery
+
+Authenticated users can submit a worldwide place search with
+`GET /api/places/discover?q=...`; `lat` and `lng` may be supplied together to
+bias ranking without restricting results to that area. The endpoint returns a
+small typed list and is intended for explicit search submission, not
+per-keystroke autocomplete.
+
+The default `TRAVEL_PLACE_DISCOVERY_URL=https://photon.komoot.io/api` uses
+Photon's public demo service. Its operator permits reasonable project use but
+does not guarantee availability and may throttle extensive traffic. The API
+therefore applies a short timeout, a bounded in-memory TTL cache, a per-account
+request limit, and an application-wide upstream-miss limit. Configure a private
+Photon-compatible endpoint before higher-volume or availability-sensitive use;
+all discovery settings are listed in `.env.example`.
+
 ## Authorization model
 
 - `visitor`: session and access-application endpoints only.
