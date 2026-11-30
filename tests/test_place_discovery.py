@@ -281,6 +281,29 @@ class PlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NolPlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_nol_image_renditions_and_fallbacks(self) -> None:
+        base = "https://multimedia.yanolja.com/images/nol-pois/example"
+        square = base + "?type=cover&width=256"
+        full = base + "?type=resize&width=1000"
+        cases = (
+            ({"sizes": {"small_square": {"url": square}, "full": {"url": full}}}, square, full),
+            ({"sizes": {"large": {"url": full}}}, full, full),
+            ({"sizes": {"full": {"url": "https://unrelated.example/photo"}}}, None, None),
+            ({"sourceUrl": "example.com", "sizes": None}, None, None),
+            (None, None, None),
+        )
+        for image, expected_thumb, expected_cover in cases:
+            with self.subTest(image=image):
+                poi = NOL_POIS["data"]["pois"][0]
+                response = {"data": {"pois": [{**poi, "source": {**poi["source"], "image": image}}]}}
+
+                def opener(request, *, timeout):
+                    self.assertIn("names geolocation image", json.loads(request.data)["query"])
+                    return _Response(json.dumps(response).encode())
+
+                places = await _nol_service(opener=opener).discover(query="카페", requester_id="tester")
+                self.assertEqual((places[0].thumbnailUrl, places[0].coverImageUrl), (expected_thumb, expected_cover))
+
     async def test_maps_keyword_search_without_fabricating_an_address(self) -> None:
         requests = []
 

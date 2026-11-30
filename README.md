@@ -105,6 +105,8 @@ Both NOL branches use the same result shape:
   "name": "...",
   "address": null,
   "areaName": "...",
+  "thumbnailUrl": null,
+  "coverImageUrl": null,
   "primaryType": "food|coffee|bar|culture|nature|shopping|stay|other",
   "latitude": 0,
   "longitude": 0,
@@ -112,6 +114,8 @@ Both NOL branches use the same result shape:
   "reviewCount": 7
 }
 ```
+
+For places with a NOL photo, `thumbnailUrl` and `coverImageUrl` contain HTTPS CDN links for the square preview and larger photo. Both fields are nullable.
 
 NOL search does not provide a street address, so `address` remains `null`;
 `areaName` is display metadata and must not be promoted to an address. Rating

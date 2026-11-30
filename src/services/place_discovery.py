@@ -55,7 +55,7 @@ query SearchPois(
     id
     type
     categories
-    source { names geolocation }
+    source { names geolocation image }
     geoMetadata { areas }
   }
 }
@@ -730,6 +730,7 @@ def _parse_nol_poi(poi: object) -> PlaceDiscoveryResult | None:
         return None
 
     category_names = _nol_category_names(poi.get("categories"))
+    thumbnail, cover = _nol_image_urls(source.get("image"))
     result = PlaceDiscoveryResult(
         id=f"nol:{poi_id}",
         name=name,
@@ -738,8 +739,32 @@ def _parse_nol_poi(poi: object) -> PlaceDiscoveryResult | None:
         latitude=latitude,
         longitude=longitude,
         primaryType=_map_nol_category(resource_type, category_names),
+        thumbnailUrl=thumbnail,
+        coverImageUrl=cover,
     )
     return result
+
+
+def _nol_image_urls(image: object) -> tuple[str | None, str | None]:
+    sizes = image.get("sizes") if isinstance(image, dict) else None
+    if not isinstance(sizes, dict):
+        return None, None
+
+    def rendition(size: str) -> str | None:
+        entry = sizes.get(size)
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(url, str) or len(url) > 1000 or any(c.isspace() or ord(c) < 32 for c in url):
+            return None
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        if parsed.scheme == "https" and parsed.netloc.lower() == "multimedia.yanolja.com" and parsed.path:
+            return url
+        return None
+
+    square, large, full = (rendition(size) for size in ("small_square", "large", "full"))
+    return square or large or full, full or large or square
 
 
 def _nol_resource_types(payload: object) -> dict[str, str]:
