@@ -73,7 +73,7 @@ requirements.txt
 | Router | Routes |
 |--------|--------|
 | `session.py` (`/api/session`) | `POST /oidc/start`, `GET /oidc/callback`, `GET /me`, `POST /logout`, `POST /service-application` |
-| `places.py` (`/api/places`) | authenticated explicit-submit `GET /api/places/discover` (Photon default, NOL opt-in with 20-item offset pages), authenticated NOL `GET /api/places/region-recommendations` (`radiusKm` max 50, optional wide-area `areaName`), `GET/POST /api/places`, `GET /api/places/deleted`, `GET/PUT/DELETE /api/places/{place_id}`, `POST /api/places/{place_id}/restore`, admin-only `POST /api/places/resolve-map-link`, compatibility `POST /api/places/resolve-google-link`, `POST /api/places/{place_id}/reviews` |
+| `places.py` (`/api/places`) | authenticated explicit-submit `GET /api/places/discover` (Photon default, NOL opt-in with 20-item offset pages), authenticated single-click Photon `GET /api/places/reverse-address`, authenticated NOL `GET /api/places/region-recommendations` (`radiusKm` max 50, optional wide-area `areaName`), `GET/POST /api/places`, `GET /api/places/deleted`, `GET/PUT/DELETE /api/places/{place_id}`, `POST /api/places/{place_id}/restore`, admin-only `POST /api/places/resolve-map-link`, compatibility `POST /api/places/resolve-google-link`, `POST /api/places/{place_id}/reviews` |
 | `courses.py` (`/api/courses`) | `GET/POST /api/courses`, `GET/DELETE /api/courses/{course_id}`, `POST /api/courses/export`, `POST /api/courses/import` |
 | `friends.py` (`/api/friends`) | `GET /search`, `POST /requests`, `GET /requests/incoming`, `GET /requests/outgoing`, `POST /requests/{id}/accept`, `POST /requests/{id}/reject`, `GET /api/friends`, `DELETE /api/friends/{account_id}` |
 | `uploads.py` (`/api/uploads`) | `POST /api/uploads` |
@@ -112,7 +112,7 @@ docker run --rm --env-file .env travel-api-fastapi python -m src.import_worker
 - `TRAVEL_ALLOWED_ORIGINS`, `TRAVEL_WEB_BASE_URL`, `TRAVEL_OIDC_*`, `TRAVEL_SESSION_COOKIE_*`, `TRAVEL_SESSION_MAX_AGE_SECONDS`
 - `AUTH_SERVICE_KEY_ID`, `AUTH_SERVICE_SECRET` — auth internal `account.search`, `permission.read` credential. legacy migration과 친구 검색, 신청 상태 확인에 필요.
 - `TRAVEL_LEGACY_OWNER_LOGIN_ID` — legacy row owner exact-match login id (기본 `lafamila`).
-- `TRAVEL_PLACE_DISCOVERY_URL`, `TRAVEL_PLACE_DISCOVERY_USER_AGENT`, `TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS`, `TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT` — Photon-compatible worldwide explicit-submit search. Public demo 기본값은 소규모 사용 전용이며 무가용성/스로틀 가능.
+- `TRAVEL_PLACE_DISCOVERY_URL`, `TRAVEL_PLACE_DISCOVERY_USER_AGENT`, `TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS`, `TRAVEL_PLACE_REVERSE_TIMEOUT_SECONDS`, `TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT` — Photon-compatible worldwide explicit-submit search. 단일 장소 클릭의 reverse address는 URL의 `/reverse` sibling과 별도 bounded timeout(기본 8초)을 사용한다. Public demo 기본값은 소규모 사용 전용이며 무가용성/스로틀 가능.
 - `TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS`, `TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES`, `TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE`, `TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE` — Photon과 고정 NOL GraphQL provider가 공유하는 프로세스 로컬 fair-use cache/rate bound. NOL keyword page는 20건 고정이며 region nearby/area-name pool도 각각 최대 20건이다.
 - `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME` — shared root MySQL/MariaDB 또는 외부 운영 DB. 로컬 기본 DB 이름은 `travelnote`.
 - `STORAGE_BACKEND` — `localstack`(dev) 또는 `r2`(prod). provider 동작을 명시적으로 분리한다.

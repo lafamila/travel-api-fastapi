@@ -149,6 +149,10 @@ class PlaceDiscoveryResult(BaseModel):
     reviewCount: int | None = Field(default=None, ge=0)
 
 
+class ReverseAddressResponse(BaseModel):
+    address: str | None
+
+
 class TripWindow(BaseModel):
     startAt: str
     endAt: str

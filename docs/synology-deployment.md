@@ -93,9 +93,13 @@ TRAVEL_MEDIA_TEMPORARY_TTL_HOURS=24
 Keep `TRAVEL_OIDC_CLIENT_SECRET`, `AUTH_SERVICE_KEY_ID`, and
 `AUTH_SERVICE_SECRET` in `.env` and never put their values in this document.
 The default place-discovery URL is Photon's best-effort public demo and may be
-throttled or unavailable. The listed cache and rate bounds are appropriate for
-this small personal deployment; use a private Photon-compatible endpoint before
-raising them or depending on production-grade availability.
+throttled or unavailable. Single-click reverse address lookup uses the same
+host's sibling `/reverse` endpoint. Those requests have a separate
+`TRAVEL_PLACE_REVERSE_TIMEOUT_SECONDS` bound (default 8 seconds) while sharing
+the discovery cache/rate settings. Those bounds are appropriate for this small
+personal deployment; use a private
+Photon-compatible endpoint before raising them or depending on production-grade
+availability.
 The R2 secret access key is also server-only and is displayed only once when
 the Cloudflare token is created.
 

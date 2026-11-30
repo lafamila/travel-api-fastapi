@@ -115,7 +115,8 @@ Both NOL branches use the same result shape:
 }
 ```
 
-For places with a NOL photo, `thumbnailUrl` and `coverImageUrl` contain HTTPS CDN links for the square preview and larger photo. Both fields are nullable.
+For places with a NOL photo, `thumbnailUrl` and `coverImageUrl` contain HTTPS
+CDN links for the square preview and larger photo. Both fields are nullable.
 
 NOL search does not provide a street address, so `address` remains `null`;
 `areaName` is display metadata and must not be promoted to an address. Rating
@@ -123,15 +124,45 @@ and review count are optional. Region results make one best-effort public review
 summary lookup and use it to rank reviewed candidates; candidates still return
 when review enrichment fails.
 
+The anonymous, user-facing search/detail flow was checked again on 2026-12-01.
+`SearchPois("호시노 커피")` returned POI ID
+`2265a78f-383f-47c8-aed2-fce410fc22ed`, which exactly matches the public Triple
+restaurant detail URL. That detail page visibly contains a real street address,
+while the observed `SearchPois` selection still has no address. The current page
+redirects to a challenged `tour.yanolja.com` route before an ordinary anonymous
+detail-data request can be captured, so there is no observed stable detail API
+contract to call from this service. It does not guess GraphQL fields/endpoints,
+scrape challenged HTML, or replay credentials. If a stable public detail request
+is observed later, its directly associated address should take precedence over
+reverse geocoding.
+
+After a user selects one place, the authenticated registration flow can resolve
+that coordinate separately:
+
+```text
+GET /api/places/reverse-address?lat=...&lng=...
+```
+
+The response is always `{"address": string|null}`. The endpoint calls the
+`/reverse` sibling of `TRAVEL_PLACE_DISCOVERY_URL` (the default is Photon's
+worldwide public `/reverse` endpoint), uses a separately configurable bounded
+timeout plus the same per-account and upstream-miss rate limits, in-flight
+request coalescing, and TTL/LRU cache settings as place discovery. It accepts
+one coordinate pair only and is intended for an explicit place click, not
+autocomplete, map sweeps, or bulk enrichment. A valid upstream response with no
+usable address returns `null`; timeout, rate-limit, and upstream failures remain
+distinct HTTP errors.
+
 The default `TRAVEL_PLACE_DISCOVERY_URL=https://photon.komoot.io/api` uses
 Photon's public demo service. Its operator permits reasonable project use but
 does not guarantee availability and may throttle extensive traffic. The API
 therefore applies a short timeout, a bounded in-memory TTL cache, a per-account
 request limit, and an application-wide upstream-miss limit. Configure a private
 Photon-compatible endpoint before higher-volume or availability-sensitive use;
-all discovery settings are listed in `.env.example`. The NOL provider reuses
-the same timeout, cache, result-miss, and per-account fair-use settings and never
-accepts an upstream URL or GraphQL body from clients.
+all discovery settings are listed in `.env.example`. The reverse endpoint uses
+its own bounded timeout; it and the NOL provider reuse the discovery cache,
+result-miss, and per-account fair-use settings and never accept an upstream URL
+or GraphQL body from clients.
 
 The observed NOL Day 1 recommendation and trip-plan operations require a trip
 ID from a logged-in personalized flow. No documented, legitimately public

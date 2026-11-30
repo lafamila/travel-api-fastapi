@@ -10,7 +10,7 @@ import socket
 import time
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from ..config import (
@@ -22,6 +22,7 @@ from ..config import (
     TRAVEL_PLACE_DISCOVERY_URL,
     TRAVEL_PLACE_DISCOVERY_USER_AGENT,
     TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE,
+    TRAVEL_PLACE_REVERSE_TIMEOUT_SECONDS,
 )
 from ..schemas import PlaceDiscoveryResult
 
@@ -95,6 +96,7 @@ class PlaceDiscoveryService:
         endpoint_url: str = TRAVEL_PLACE_DISCOVERY_URL,
         user_agent: str = TRAVEL_PLACE_DISCOVERY_USER_AGENT,
         timeout_seconds: float = TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS,
+        reverse_timeout_seconds: float = TRAVEL_PLACE_REVERSE_TIMEOUT_SECONDS,
         result_limit: int = TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT,
         cache_ttl_seconds: int = TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS,
         cache_max_entries: int = TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES,
@@ -110,6 +112,7 @@ class PlaceDiscoveryService:
         self.endpoint_url = _validate_endpoint_url(endpoint_url)
         self.user_agent = user_agent or "teddy-travel/1.0"
         self.timeout_seconds = timeout_seconds
+        self.reverse_timeout_seconds = reverse_timeout_seconds
         self.result_limit = result_limit
         self.cache_ttl_seconds = cache_ttl_seconds
         self.cache_max_entries = cache_max_entries
@@ -126,6 +129,14 @@ class PlaceDiscoveryService:
         self._inflight: dict[
             tuple[str, float | None, float | None],
             asyncio.Task[list[PlaceDiscoveryResult]],
+        ] = {}
+        self._reverse_cache: OrderedDict[
+            tuple[float, float],
+            tuple[float, str | None],
+        ] = OrderedDict()
+        self._reverse_inflight: dict[
+            tuple[float, float],
+            asyncio.Task[str | None],
         ] = {}
 
     async def discover(
@@ -147,6 +158,34 @@ class PlaceDiscoveryService:
             fetcher=self._fetch,
             fetch_args=(query, latitude, longitude),
         )
+
+    async def reverse_address(
+        self,
+        *,
+        requester_id: str,
+        latitude: float,
+        longitude: float,
+    ) -> str | None:
+        now = self._clock()
+        self._enforce_user_rate_limit(requester_id, now)
+        cache_key = (round(latitude, 5), round(longitude, 5))
+        cache_hit, cached = self._get_cached_reverse(cache_key, now)
+        if cache_hit:
+            return cached
+
+        task = self._reverse_inflight.get(cache_key)
+        if task is None:
+            self._enforce_upstream_rate_limit(now)
+            task = asyncio.create_task(
+                asyncio.to_thread(self._fetch_reverse_address, latitude, longitude)
+            )
+            self._reverse_inflight[cache_key] = task
+            task.add_done_callback(
+                lambda completed, key=cache_key: self._finish_reverse_inflight(
+                    key, completed
+                )
+            )
+        return await asyncio.shield(task)
 
     async def _discover_cached(
         self,
@@ -200,9 +239,44 @@ class PlaceDiscoveryService:
         )
         return _parse_feature_collection(self._read_payload(request), self.result_limit)
 
-    def _read_payload(self, request: Request) -> object:
+    def _fetch_reverse_address(
+        self,
+        latitude: float,
+        longitude: float,
+    ) -> str | None:
+        params = {
+            "lat": f"{latitude:.7f}",
+            "lon": f"{longitude:.7f}",
+        }
+        request = Request(
+            f"{_reverse_endpoint_url(self.endpoint_url)}?{urlencode(params)}",
+            headers={
+                "Accept": "application/geo+json, application/json",
+                "User-Agent": self.user_agent,
+            },
+        )
+        return _parse_reverse_address(
+            self._read_payload(
+                request,
+                timeout_seconds=self.reverse_timeout_seconds,
+            )
+        )
+
+    def _read_payload(
+        self,
+        request: Request,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> object:
         try:
-            with self._opener(request, timeout=self.timeout_seconds) as response:
+            with self._opener(
+                request,
+                timeout=(
+                    self.timeout_seconds
+                    if timeout_seconds is None
+                    else timeout_seconds
+                ),
+            ) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
         except (TimeoutError, socket.timeout) as error:
             raise PlaceDiscoveryTimeoutError("Place discovery timed out") from error
@@ -300,6 +374,45 @@ class PlaceDiscoveryService:
             return
         self._store_cached(key, results, self._clock())
 
+    def _get_cached_reverse(
+        self,
+        key: tuple[float, float],
+        now: float,
+    ) -> tuple[bool, str | None]:
+        cached = self._reverse_cache.get(key)
+        if cached is None:
+            return False, None
+        expires_at, address = cached
+        if expires_at <= now:
+            del self._reverse_cache[key]
+            return False, None
+        self._reverse_cache.move_to_end(key)
+        return True, address
+
+    def _finish_reverse_inflight(
+        self,
+        key: tuple[float, float],
+        task: asyncio.Task[str | None],
+    ) -> None:
+        if self._reverse_inflight.get(key) is not task:
+            return
+        del self._reverse_inflight[key]
+        if task.cancelled():
+            return
+        try:
+            address = task.result()
+        except Exception:
+            return
+        if self.cache_ttl_seconds <= 0:
+            return
+        self._reverse_cache[key] = (
+            self._clock() + self.cache_ttl_seconds,
+            address,
+        )
+        self._reverse_cache.move_to_end(key)
+        while len(self._reverse_cache) > self.cache_max_entries:
+            self._reverse_cache.popitem(last=False)
+
     def _prune_user_requests(self, now: float) -> None:
         while self._user_requests:
             requester_id = next(iter(self._user_requests))
@@ -327,6 +440,16 @@ def _validate_endpoint_url(value: str) -> str:
     return value.rstrip("/")
 
 
+def _reverse_endpoint_url(endpoint_url: str) -> str:
+    parsed = urlsplit(endpoint_url)
+    path = parsed.path.rstrip("/")
+    if path.rsplit("/", 1)[-1] == "api":
+        path = f"{path.rsplit('/', 1)[0]}/reverse"
+    else:
+        path = f"{path}/reverse"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
 def _prune_timestamps(timestamps: deque[float], now: float) -> None:
     cutoff = now - RATE_WINDOW_SECONDS
     while timestamps and timestamps[0] <= cutoff:
@@ -352,6 +475,24 @@ def _parse_feature_collection(
         if len(results) >= result_limit:
             break
     return results
+
+
+def _parse_reverse_address(payload: object) -> str | None:
+    if not isinstance(payload, dict) or not isinstance(payload.get("features"), list):
+        raise PlaceDiscoveryUnavailableError(
+            "Reverse geocoding upstream returned an invalid feature collection"
+        )
+    for feature in payload["features"]:
+        if not isinstance(feature, dict) or not isinstance(
+            feature.get("properties"), dict
+        ):
+            continue
+        properties = feature["properties"]
+        name = _clean_text(properties.get("name"), 200) or ""
+        address = _build_address(properties, name)
+        if address is not None:
+            return address
+    return None
 
 
 def _parse_feature(feature: object) -> PlaceDiscoveryResult | None:

@@ -15,6 +15,7 @@ from src.auth_utils import get_current_user
 from src.routers.places import (
     discover_places,
     get_region_recommendations,
+    reverse_address,
     router,
 )
 from src.schemas import PlaceDiscoveryResult
@@ -62,6 +63,49 @@ PHOTON_RESPONSE = b"""
         "country": "Germany",
         "countrycode": "de"
       }
+    }
+  ]
+}
+"""
+
+PHOTON_REVERSE_KOREA = b"""
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Gangnyeongjeon Hall",
+        "street": "Samcheong-ro",
+        "district": "Cheongunhyoja-dong",
+        "city": "Seoul",
+        "postcode": "03062",
+        "country": "South Korea",
+        "countrycode": "KR"
+      },
+      "geometry": {"type": "Point", "coordinates": [126.9770238, 37.5795301]}
+    }
+  ]
+}
+"""
+
+PHOTON_REVERSE_INTERNATIONAL = b"""
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Tour Eiffel 3e etage",
+        "street": "Avenue Gustave Eiffel",
+        "district": "Paris",
+        "city": "Paris",
+        "state": "Ile-de-France",
+        "postcode": "75007",
+        "country": "France",
+        "countrycode": "FR"
+      },
+      "geometry": {"type": "Point", "coordinates": [2.2944963, 48.8582914]}
     }
   ]
 }
@@ -278,6 +322,116 @@ class PlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
     def test_rejects_unsafe_configurable_endpoint(self) -> None:
         with self.assertRaises(ValueError):
             _service(endpoint_url="https://user:secret@example.test/api")
+
+    async def test_reverse_address_maps_korean_result_and_caches_coordinate(
+        self,
+    ) -> None:
+        requests = []
+
+        def opener(request, *, timeout):
+            requests.append((request, timeout))
+            return _Response(PHOTON_REVERSE_KOREA)
+
+        service = _service(opener=opener)
+        first = await service.reverse_address(
+            requester_id="account-1",
+            latitude=37.579617,
+            longitude=126.977041,
+        )
+        second = await service.reverse_address(
+            requester_id="account-2",
+            latitude=37.5796171,
+            longitude=126.9770411,
+        )
+
+        self.assertEqual(
+            first,
+            "Samcheong-ro, Cheongunhyoja-dong, Seoul, 03062, South Korea (KR)",
+        )
+        self.assertEqual(second, first)
+        self.assertEqual(len(requests), 1)
+        request, timeout = requests[0]
+        parsed = urlsplit(request.full_url)
+        self.assertEqual(parsed.path, "/reverse")
+        self.assertEqual(
+            parse_qs(parsed.query),
+            {"lat": ["37.5796170"], "lon": ["126.9770410"]},
+        )
+        self.assertEqual(request.get_header("User-agent"), "test-agent")
+        self.assertEqual(timeout, 2.5)
+
+    async def test_reverse_address_maps_international_result(self) -> None:
+        service = _service(
+            opener=lambda *_args, **_kwargs: _Response(
+                PHOTON_REVERSE_INTERNATIONAL
+            )
+        )
+
+        address = await service.reverse_address(
+            requester_id="account-1",
+            latitude=48.85837,
+            longitude=2.294481,
+        )
+
+        self.assertEqual(
+            address,
+            "Avenue Gustave Eiffel, Paris, Ile-de-France, 75007, France (FR)",
+        )
+
+    async def test_reverse_address_caches_missing_result(self) -> None:
+        calls = []
+
+        def opener(*_args, **_kwargs):
+            calls.append(True)
+            return _Response(b'{"type":"FeatureCollection","features":[]}')
+
+        service = _service(opener=opener)
+        first = await service.reverse_address(
+            requester_id="account-1",
+            latitude=0,
+            longitude=0,
+        )
+        second = await service.reverse_address(
+            requester_id="account-2",
+            latitude=0,
+            longitude=0,
+        )
+
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(len(calls), 1)
+
+    async def test_reverse_address_cache_does_not_bypass_user_rate_limit(
+        self,
+    ) -> None:
+        service = _service(
+            opener=lambda *_args, **_kwargs: _Response(PHOTON_REVERSE_KOREA),
+            user_rate_limit_per_minute=1,
+        )
+        await service.reverse_address(
+            requester_id="account-1",
+            latitude=37.579617,
+            longitude=126.977041,
+        )
+
+        with self.assertRaises(PlaceDiscoveryRateLimitError):
+            await service.reverse_address(
+                requester_id="account-1",
+                latitude=37.579617,
+                longitude=126.977041,
+            )
+
+    async def test_reverse_address_rejects_invalid_upstream_shape(self) -> None:
+        service = _service(
+            opener=lambda *_args, **_kwargs: _Response(b'{"features":null}')
+        )
+
+        with self.assertRaises(PlaceDiscoveryUnavailableError):
+            await service.reverse_address(
+                requester_id="account-1",
+                latitude=37.5,
+                longitude=127,
+            )
 
 
 class NolPlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -627,6 +781,72 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             area_name="가고시마",
         )
 
+    async def test_reverse_address_route_passes_authenticated_account(self) -> None:
+        service = AsyncMock()
+        service.reverse_address.return_value = "Seoul, South Korea (KR)"
+
+        with patch(
+            "src.routers.places.get_place_discovery_service",
+            return_value=service,
+        ):
+            result = await reverse_address(
+                lat=37.579617,
+                lng=126.977041,
+                user={"account_id": "account-9"},
+            )
+
+        self.assertEqual(
+            result.model_dump(),
+            {"address": "Seoul, South Korea (KR)"},
+        )
+        service.reverse_address.assert_awaited_once_with(
+            requester_id="account-9",
+            latitude=37.579617,
+            longitude=126.977041,
+        )
+
+    async def test_reverse_address_route_returns_null_when_missing(self) -> None:
+        service = AsyncMock()
+        service.reverse_address.return_value = None
+
+        with patch(
+            "src.routers.places.get_place_discovery_service",
+            return_value=service,
+        ):
+            result = await reverse_address(
+                lat=0,
+                lng=0,
+                user={"account_id": "account-9"},
+            )
+
+        self.assertEqual(result.model_dump(), {"address": None})
+
+    async def test_reverse_address_route_maps_service_errors(self) -> None:
+        cases = (
+            (PlaceDiscoveryRateLimitError("limited"), 429, {"Retry-After": "60"}),
+            (PlaceDiscoveryTimeoutError("timed out"), 504, None),
+            (PlaceDiscoveryUnavailableError("unavailable"), 502, None),
+        )
+        for error, expected_status, expected_headers in cases:
+            with self.subTest(error=type(error).__name__):
+                service = AsyncMock()
+                service.reverse_address.side_effect = error
+                with (
+                    patch(
+                        "src.routers.places.get_place_discovery_service",
+                        return_value=service,
+                    ),
+                    self.assertRaises(HTTPException) as raised,
+                ):
+                    await reverse_address(
+                        lat=37.5,
+                        lng=127,
+                        user={"account_id": "account-9"},
+                    )
+                self.assertEqual(raised.exception.status_code, expected_status)
+                if expected_headers is not None:
+                    self.assertEqual(raised.exception.headers, expected_headers)
+
     def test_route_is_static_and_uses_current_user_dependency(self) -> None:
         discover_route = next(
             route for route in router.routes if route.path == "/api/places/discover"
@@ -655,6 +875,18 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             [dependency.call for dependency in region_route.dependant.dependencies],
         )
         self.assertTrue(region_route.response_model_exclude_unset)
+        reverse_route = next(
+            route
+            for route in router.routes
+            if route.path == "/api/places/reverse-address"
+        )
+        self.assertLess(
+            router.routes.index(reverse_route), router.routes.index(dynamic_route)
+        )
+        self.assertIn(
+            get_current_user,
+            [dependency.call for dependency in reverse_route.dependant.dependencies],
+        )
 
     async def test_photon_rejects_nol_offset(self) -> None:
         with self.assertRaises(HTTPException) as raised:
@@ -684,11 +916,21 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 "/api/places/region-recommendations"
             ]["get"]["parameters"]
         }
+        reverse_parameters = {
+            parameter["name"]: parameter["schema"]
+            for parameter in schema["paths"]["/api/places/reverse-address"]["get"][
+                "parameters"
+            ]
+        }
 
         self.assertEqual(discover_parameters["provider"]["enum"], ["photon", "nol"])
         self.assertEqual(discover_parameters["offset"]["minimum"], 0)
         self.assertEqual(region_parameters["radiusKm"]["exclusiveMinimum"], 0)
         self.assertEqual(region_parameters["radiusKm"]["maximum"], 50)
+        self.assertEqual(reverse_parameters["lat"]["minimum"], -90)
+        self.assertEqual(reverse_parameters["lat"]["maximum"], 90)
+        self.assertEqual(reverse_parameters["lng"]["minimum"], -180)
+        self.assertEqual(reverse_parameters["lng"]["maximum"], 180)
         area_name_schema = next(
             option
             for option in region_parameters["areaName"]["anyOf"]
@@ -702,6 +944,7 @@ def _service(**overrides) -> PlaceDiscoveryService:
         "endpoint_url": "https://photon.example.test/api",
         "user_agent": "test-agent",
         "timeout_seconds": 2.5,
+        "reverse_timeout_seconds": 2.5,
         "result_limit": 6,
         "cache_ttl_seconds": 900,
         "cache_max_entries": 16,

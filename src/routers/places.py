@@ -11,6 +11,7 @@ from ..schemas import (
     GoogleMapsLinkResolution,
     MapLinkResolution,
     PlaceDiscoveryResult,
+    ReverseAddressResponse,
     ResolveGoogleMapsLinkRequest,
     ResolveMapLinkRequest,
     TravelPlace,
@@ -320,6 +321,35 @@ async def discover_places(
         raise HTTPException(
             status_code=502,
             detail="Place discovery is temporarily unavailable",
+        ) from error
+
+
+@router.get("/reverse-address", response_model=ReverseAddressResponse)
+async def reverse_address(
+    lat: Annotated[float, Query(ge=-90, le=90)],
+    lng: Annotated[float, Query(ge=-180, le=180)],
+    user: dict = Depends(get_current_user),
+):
+    try:
+        address = await get_place_discovery_service().reverse_address(
+            requester_id=str(user["account_id"]),
+            latitude=lat,
+            longitude=lng,
+        )
+        return ReverseAddressResponse(address=address)
+    except PlaceDiscoveryRateLimitError as error:
+        raise HTTPException(
+            status_code=429,
+            detail=str(error),
+            headers={"Retry-After": "60"},
+        ) from error
+    except PlaceDiscoveryTimeoutError as error:
+        raise HTTPException(status_code=504, detail=str(error)) from error
+    except PlaceDiscoveryUnavailableError as error:
+        logger.warning("reverse geocoding failed: %s", error)
+        raise HTTPException(
+            status_code=502,
+            detail="Reverse address is temporarily unavailable",
         ) from error
 
 
