@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
@@ -40,6 +40,7 @@ from ..services.place_discovery import (
     PlaceDiscoveryRateLimitError,
     PlaceDiscoveryTimeoutError,
     PlaceDiscoveryUnavailableError,
+    get_nol_place_discovery_service,
     get_place_discovery_service,
 )
 from ..services.storage import is_managed_object_url
@@ -260,11 +261,17 @@ async def get_places(
             ]
 
 
-@router.get("/discover", response_model=list[PlaceDiscoveryResult])
+@router.get(
+    "/discover",
+    response_model=list[PlaceDiscoveryResult],
+    response_model_exclude_unset=True,
+)
 async def discover_places(
     q: Annotated[str, Query(min_length=2, max_length=120)],
     lat: Annotated[float | None, Query(ge=-90, le=90)] = None,
     lng: Annotated[float | None, Query(ge=-180, le=180)] = None,
+    provider: Annotated[Literal["photon", "nol"], Query()] = "photon",
+    offset: Annotated[int, Query(ge=0)] = 0,
     user: dict = Depends(get_current_user),
 ):
     if any(ord(character) < 32 or ord(character) == 127 for character in q):
@@ -280,7 +287,20 @@ async def discover_places(
             status_code=422,
             detail="lat and lng must be provided together",
         )
+    if provider == "photon" and offset != 0:
+        raise HTTPException(
+            status_code=422,
+            detail="offset is supported only when provider=nol",
+        )
     try:
+        if provider == "nol":
+            return await get_nol_place_discovery_service().discover(
+                query=query,
+                requester_id=str(user["account_id"]),
+                latitude=lat,
+                longitude=lng,
+                offset=offset,
+            )
         return await get_place_discovery_service().discover(
             query=query,
             requester_id=str(user["account_id"]),
@@ -300,6 +320,57 @@ async def discover_places(
         raise HTTPException(
             status_code=502,
             detail="Place discovery is temporarily unavailable",
+        ) from error
+
+
+@router.get(
+    "/region-recommendations",
+    response_model=list[PlaceDiscoveryResult],
+    response_model_exclude_unset=True,
+)
+async def get_region_recommendations(
+    lat: Annotated[float, Query(ge=-90, le=90)],
+    lng: Annotated[float, Query(ge=-180, le=180)],
+    radiusKm: Annotated[float, Query(gt=0, le=50)],
+    areaName: Annotated[str | None, Query(min_length=2, max_length=80)] = None,
+    user: dict = Depends(get_current_user),
+):
+    area_name = None
+    if areaName is not None:
+        if any(
+            ord(character) < 32 or ord(character) == 127 for character in areaName
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="areaName contains unsupported characters",
+            )
+        area_name = " ".join(areaName.split())
+        if len(area_name) < 2:
+            raise HTTPException(
+                status_code=422,
+                detail="areaName must contain at least 2 characters",
+            )
+    try:
+        return await get_nol_place_discovery_service().region_recommendations(
+            requester_id=str(user["account_id"]),
+            latitude=lat,
+            longitude=lng,
+            radius_km=radiusKm,
+            area_name=area_name,
+        )
+    except PlaceDiscoveryRateLimitError as error:
+        raise HTTPException(
+            status_code=429,
+            detail=str(error),
+            headers={"Retry-After": "60"},
+        ) from error
+    except PlaceDiscoveryTimeoutError as error:
+        raise HTTPException(status_code=504, detail=str(error)) from error
+    except PlaceDiscoveryUnavailableError as error:
+        logger.warning("NOL region recommendations failed: %s", error)
+        raise HTTPException(
+            status_code=502,
+            detail="Region recommendations are temporarily unavailable",
         ) from error
 
 

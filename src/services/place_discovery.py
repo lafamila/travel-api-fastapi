@@ -27,6 +27,49 @@ from ..schemas import PlaceDiscoveryResult
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 RATE_WINDOW_SECONDS = 60.0
+NOL_GRAPHQL_URL = "https://tour.yanolja.com/nol-api/graphql"
+NOL_KEYWORD_PAGE_SIZE = 20
+NOL_REGION_POOL_SIZE = 20
+NOL_POI_TYPES = ["attraction", "hotel", "restaurant"]
+NOL_SEARCH_QUERY = """\
+query SearchPois(
+  $keyword: String!,
+  $types: [String!]!,
+  $sortBy: String,
+  $from: Int!,
+  $size: Int!,
+  $lat: String,
+  $lon: String,
+  $distance: String
+) {
+  pois: getPois(
+    keyword: $keyword
+    types: $types
+    sortBy: $sortBy
+    from: $from
+    size: $size
+    lat: $lat
+    lon: $lon
+    distance: $distance
+  ) {
+    id
+    type
+    categories
+    source { names geolocation }
+    geoMetadata { areas }
+  }
+}
+"""
+NOL_REVIEWS_QUERY = """\
+query GetNolReviewResourceBoards($resources: [NolReviewResourceInput!]!) {
+  mgetNolReviewResourceBoards(resources: $resources) {
+    resourceId
+    resourceType
+    reviewsCount
+    averageRating
+  }
+}
+"""
 
 
 class PlaceDiscoveryError(Exception):
@@ -93,13 +136,28 @@ class PlaceDiscoveryService:
         latitude: float | None = None,
         longitude: float | None = None,
     ) -> list[PlaceDiscoveryResult]:
-        now = self._clock()
-        self._enforce_user_rate_limit(requester_id, now)
         cache_key = (
             query.casefold(),
             round(latitude, 4) if latitude is not None else None,
             round(longitude, 4) if longitude is not None else None,
         )
+        return await self._discover_cached(
+            cache_key=cache_key,
+            requester_id=requester_id,
+            fetcher=self._fetch,
+            fetch_args=(query, latitude, longitude),
+        )
+
+    async def _discover_cached(
+        self,
+        *,
+        cache_key: tuple[str, float | None, float | None],
+        requester_id: str,
+        fetcher: Callable[..., list[PlaceDiscoveryResult]],
+        fetch_args: tuple,
+    ) -> list[PlaceDiscoveryResult]:
+        now = self._clock()
+        self._enforce_user_rate_limit(requester_id, now)
         cached = self._get_cached(cache_key, now)
         if cached is not None:
             return [item.model_copy() for item in cached]
@@ -109,10 +167,8 @@ class PlaceDiscoveryService:
             self._enforce_upstream_rate_limit(now)
             task = asyncio.create_task(
                 asyncio.to_thread(
-                    self._fetch,
-                    query,
-                    latitude,
-                    longitude,
+                    fetcher,
+                    *fetch_args,
                 )
             )
             self._inflight[cache_key] = task
@@ -142,12 +198,17 @@ class PlaceDiscoveryService:
                 "User-Agent": self.user_agent,
             },
         )
+        return _parse_feature_collection(self._read_payload(request), self.result_limit)
+
+    def _read_payload(self, request: Request) -> object:
         try:
             with self._opener(request, timeout=self.timeout_seconds) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
         except (TimeoutError, socket.timeout) as error:
             raise PlaceDiscoveryTimeoutError("Place discovery timed out") from error
         except HTTPError as error:
+            if error.code == 429:
+                raise PlaceDiscoveryRateLimitError("Place discovery upstream rate limit exceeded") from error
             raise PlaceDiscoveryUnavailableError(
                 f"Place discovery upstream returned HTTP {error.code}"
             ) from error
@@ -173,7 +234,7 @@ class PlaceDiscoveryService:
             raise PlaceDiscoveryUnavailableError(
                 "Place discovery upstream returned invalid JSON"
             ) from error
-        return _parse_feature_collection(payload, self.result_limit)
+        return payload
 
     def _enforce_user_rate_limit(self, requester_id: str, now: float) -> None:
         self._prune_user_requests(now)
@@ -401,7 +462,399 @@ def _result_id(
     return f"photon:result:{hashlib.sha256(identity).hexdigest()[:20]}"
 
 
+class NolPlaceDiscoveryService(PlaceDiscoveryService):
+    def __init__(self, *, endpoint_url: str = NOL_GRAPHQL_URL, **kwargs) -> None:
+        super().__init__(endpoint_url=endpoint_url, **kwargs)
+
+    async def discover(
+        self,
+        *,
+        query: str,
+        requester_id: str,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        offset: int = 0,
+    ) -> list[PlaceDiscoveryResult]:
+        _ = (latitude, longitude)
+        return await self._discover_cached(
+            cache_key=(
+                json.dumps(
+                    ["keyword", query.casefold(), offset],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                None,
+                None,
+            ),
+            requester_id=requester_id,
+            fetcher=self._fetch_keyword,
+            fetch_args=(query, offset),
+        )
+
+    async def region_recommendations(
+        self,
+        *,
+        requester_id: str,
+        latitude: float,
+        longitude: float,
+        radius_km: float,
+        area_name: str | None = None,
+    ) -> list[PlaceDiscoveryResult]:
+        return await self._discover_cached(
+            cache_key=(
+                json.dumps(
+                    ["region", radius_km, (area_name or "").casefold()],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                round(latitude, 4),
+                round(longitude, 4),
+            ),
+            requester_id=requester_id,
+            fetcher=self._fetch_region,
+            fetch_args=(latitude, longitude, radius_km, area_name),
+        )
+
+    def _fetch_keyword(
+        self,
+        query: str,
+        offset: int,
+    ) -> list[PlaceDiscoveryResult]:
+        payload = self._post_graphql(
+            operation_name="SearchPois",
+            variables={
+                "keyword": query,
+                "types": NOL_POI_TYPES,
+                "from": offset,
+                "size": NOL_KEYWORD_PAGE_SIZE,
+                "sortBy": "score",
+            },
+            query=NOL_SEARCH_QUERY,
+        )
+        return _parse_nol_pois(payload, NOL_KEYWORD_PAGE_SIZE)
+
+    def _fetch_region(
+        self,
+        latitude: float,
+        longitude: float,
+        radius_km: float,
+        area_name: str | None,
+    ) -> list[PlaceDiscoveryResult]:
+        nearby_payload = self._post_graphql(
+            operation_name="SearchPois",
+            variables={
+                "keyword": "",
+                "types": NOL_POI_TYPES,
+                "from": 0,
+                "size": NOL_REGION_POOL_SIZE,
+                "sortBy": "distance",
+                "lat": f"{latitude:.7f}",
+                "lon": f"{longitude:.7f}",
+                "distance": f"{radius_km:g}km",
+            },
+            query=NOL_SEARCH_QUERY,
+        )
+        nearby_results = [
+            result
+            for result in _parse_nol_pois(nearby_payload, NOL_REGION_POOL_SIZE)
+            if _distance_km(
+                latitude,
+                longitude,
+                result.latitude,
+                result.longitude,
+            )
+            <= radius_km
+        ]
+        payloads = [nearby_payload]
+        combined = {result.id: result for result in nearby_results}
+        if area_name:
+            try:
+                area_payload = self._post_graphql(
+                    operation_name="SearchPois",
+                    variables={
+                        "keyword": area_name,
+                        "types": NOL_POI_TYPES,
+                        "from": 0,
+                        "size": NOL_REGION_POOL_SIZE,
+                        "sortBy": "score",
+                    },
+                    query=NOL_SEARCH_QUERY,
+                )
+                area_results = _parse_nol_pois(
+                    area_payload,
+                    NOL_REGION_POOL_SIZE,
+                )
+            except PlaceDiscoveryError:
+                pass
+            else:
+                payloads.append(area_payload)
+                for result in area_results:
+                    combined.setdefault(result.id, result)
+
+        results = list(combined.values())
+        resource_types = {}
+        for payload in payloads:
+            resource_types.update(_nol_resource_types(payload))
+        review_summaries = self._fetch_review_summaries(
+            results,
+            resource_types,
+        )
+        for result in results:
+            summary = review_summaries.get(result.id.removeprefix("nol:"))
+            if summary is None:
+                continue
+            result.reviewCount, result.rating = summary
+        return sorted(
+            results,
+            key=lambda result: (
+                -_review_rank(result),
+                _distance_km(
+                    latitude,
+                    longitude,
+                    result.latitude,
+                    result.longitude,
+                ),
+                result.id,
+            ),
+        )
+
+    def _fetch_review_summaries(
+        self,
+        results: list[PlaceDiscoveryResult],
+        resource_types: dict[str, str],
+    ) -> dict[str, tuple[int, float | None]]:
+        resources = []
+        for result in results:
+            resource_id = result.id.removeprefix("nol:")
+            resource_type = resource_types.get(resource_id)
+            if isinstance(resource_type, str):
+                resources.append(
+                    {"resourceType": resource_type, "resourceId": resource_id}
+                )
+        if not resources:
+            return {}
+        try:
+            payload = self._post_graphql(
+                operation_name="GetNolReviewResourceBoards",
+                variables={"resources": resources},
+                query=NOL_REVIEWS_QUERY,
+            )
+        except PlaceDiscoveryError:
+            return {}
+        return _parse_nol_reviews(payload)
+
+    def _post_graphql(
+        self,
+        *,
+        operation_name: str,
+        variables: dict,
+        query: str,
+    ) -> object:
+        body = json.dumps(
+            {
+                "operationName": operation_name,
+                "variables": variables,
+                "query": query,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        request = Request(
+            self.endpoint_url,
+            data=body,
+            headers={
+                "Accept": "application/graphql-response+json, application/json",
+                "Content-Type": "application/json",
+                "User-Agent": self.user_agent,
+            },
+            method="POST",
+        )
+        payload = self._read_payload(request)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise PlaceDiscoveryUnavailableError(
+                "NOL place discovery returned a GraphQL error"
+            )
+        return payload
+
+
+def _parse_nol_pois(payload: object, result_limit: int) -> list[PlaceDiscoveryResult]:
+    if not isinstance(payload, dict):
+        raise PlaceDiscoveryUnavailableError("NOL returned an invalid response")
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("pois"), list):
+        raise PlaceDiscoveryUnavailableError("NOL returned an invalid POI list")
+
+    results: list[PlaceDiscoveryResult] = []
+    seen_ids: set[str] = set()
+    for poi in data["pois"]:
+        parsed = _parse_nol_poi(poi)
+        if parsed is None or parsed.id in seen_ids:
+            continue
+        seen_ids.add(parsed.id)
+        results.append(parsed)
+        if len(results) >= result_limit:
+            break
+    return results
+
+
+def _parse_nol_poi(poi: object) -> PlaceDiscoveryResult | None:
+    if not isinstance(poi, dict):
+        return None
+    poi_id = _clean_text(poi.get("id"), 100)
+    resource_type = _clean_text(poi.get("type"), 50)
+    source = poi.get("source")
+    geo_metadata = poi.get("geoMetadata")
+    if not poi_id or not resource_type or not isinstance(source, dict):
+        return None
+
+    names = source.get("names")
+    geolocation = source.get("geolocation")
+    if not isinstance(names, dict) or not isinstance(geolocation, dict):
+        return None
+    coordinates = geolocation.get("coordinates")
+    if geolocation.get("type") != "Point" or not isinstance(coordinates, list):
+        return None
+    if len(coordinates) < 2:
+        return None
+    longitude = _coordinate(coordinates[0], -180, 180)
+    latitude = _coordinate(coordinates[1], -90, 90)
+    name = next(
+        (
+            cleaned
+            for key in ("primary", "ko", "local", "en")
+            if (cleaned := _clean_text(names.get(key), 200))
+        ),
+        None,
+    )
+    if longitude is None or latitude is None or name is None:
+        return None
+
+    category_names = _nol_category_names(poi.get("categories"))
+    result = PlaceDiscoveryResult(
+        id=f"nol:{poi_id}",
+        name=name,
+        address=None,
+        areaName=_nol_area_name(geo_metadata),
+        latitude=latitude,
+        longitude=longitude,
+        primaryType=_map_nol_category(resource_type, category_names),
+    )
+    return result
+
+
+def _nol_resource_types(payload: object) -> dict[str, str]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        return {}
+    pois = payload["data"].get("pois")
+    if not isinstance(pois, list):
+        return {}
+    results = {}
+    for poi in pois:
+        if not isinstance(poi, dict):
+            continue
+        poi_id = _clean_text(poi.get("id"), 100)
+        resource_type = _clean_text(poi.get("type"), 50)
+        if poi_id and resource_type:
+            results[poi_id] = resource_type
+    return results
+
+
+def _nol_category_names(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    names = []
+    for category in value:
+        if isinstance(category, dict):
+            name = _clean_text(category.get("name"), 100)
+            if name:
+                names.append(name.casefold())
+    return names
+
+
+def _nol_area_name(value: object) -> str | None:
+    if not isinstance(value, dict) or not isinstance(value.get("areas"), list):
+        return None
+    for area in value["areas"]:
+        if isinstance(area, dict):
+            name = _clean_text(area.get("name"), 120)
+            if name:
+                return name
+    return None
+
+
+def _map_nol_category(resource_type: str, category_names: list[str]) -> str:
+    if resource_type == "hotel":
+        return "stay"
+    categories = " ".join(category_names)
+    if any(token in categories for token in ("카페", "디저트", "coffee", "cafe")):
+        return "coffee"
+    words = {word for category in category_names for word in category.replace("/", " ").split()}
+    if words.intersection({"바", "술집", "펍", "bar", "pub", "주점", "이자카야"}):
+        return "bar"
+    if any(token in categories for token in ("쇼핑", "시장", "shopping", "market")):
+        return "shopping"
+    if any(
+        token in categories
+        for token in ("자연", "공원", "해변", "산", "nature", "park", "beach")
+    ):
+        return "nature"
+    if resource_type == "restaurant":
+        return "food"
+    if resource_type == "attraction":
+        return "culture"
+    return "other"
+
+
+def _parse_nol_reviews(payload: object) -> dict[str, tuple[int, float | None]]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        return {}
+    boards = payload["data"].get("mgetNolReviewResourceBoards")
+    if not isinstance(boards, list):
+        return {}
+    results = {}
+    for board in boards:
+        if not isinstance(board, dict):
+            continue
+        resource_id = _clean_text(board.get("resourceId"), 100)
+        count = board.get("reviewsCount")
+        rating = board.get("averageRating")
+        if not resource_id or isinstance(count, bool) or not isinstance(count, int):
+            continue
+        if count < 0:
+            continue
+        parsed_rating = _coordinate(rating, 0, 5)
+        results[resource_id] = (count, parsed_rating if count > 0 else None)
+    return results
+
+
+def _distance_km(
+    latitude_a: float,
+    longitude_a: float,
+    latitude_b: float,
+    longitude_b: float,
+) -> float:
+    latitude_delta = math.radians(latitude_b - latitude_a)
+    longitude_delta = math.radians(longitude_b - longitude_a)
+    latitude_a_radians = math.radians(latitude_a)
+    latitude_b_radians = math.radians(latitude_b)
+    haversine = (
+        math.sin(latitude_delta / 2) ** 2
+        + math.cos(latitude_a_radians)
+        * math.cos(latitude_b_radians)
+        * math.sin(longitude_delta / 2) ** 2
+    )
+    return 6371.0088 * 2 * math.asin(math.sqrt(min(1.0, haversine)))
+
+
+def _review_rank(result: PlaceDiscoveryResult) -> float:
+    if result.rating is None or not result.reviewCount:
+        return 0.0
+    confidence = result.reviewCount / (result.reviewCount + 5)
+    return result.rating * confidence
+
+
 _service: PlaceDiscoveryService | None = None
+_nol_service: NolPlaceDiscoveryService | None = None
 
 
 def get_place_discovery_service() -> PlaceDiscoveryService:
@@ -409,3 +862,10 @@ def get_place_discovery_service() -> PlaceDiscoveryService:
     if _service is None:
         _service = PlaceDiscoveryService()
     return _service
+
+
+def get_nol_place_discovery_service() -> NolPlaceDiscoveryService:
+    global _nol_service
+    if _nol_service is None:
+        _nol_service = NolPlaceDiscoveryService()
+    return _nol_service

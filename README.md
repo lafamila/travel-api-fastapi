@@ -48,13 +48,76 @@ courses have no account metadata, the API searches auth for the exact
 missing or non-unique exact account match fails startup instead of assigning
 legacy data to the wrong owner.
 
-## Global place discovery
+## Place discovery
 
-Authenticated users can submit a worldwide place search with
-`GET /api/places/discover?q=...`; `lat` and `lng` may be supplied together to
-bias ranking without restricting results to that area. The endpoint returns a
-small typed list and is intended for explicit search submission, not
-per-keystroke autocomplete.
+All discovery routes require an authenticated Travel session. Photon remains
+the default provider:
+
+```text
+GET /api/places/discover?q=...&provider=photon&lat=...&lng=...
+```
+
+`provider` defaults to `photon`, and `lat`/`lng` may be supplied together to
+bias Photon ranking without restricting results to that area. Photon keeps the
+configured `TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT` (default 6).
+
+NOL keyword search is explicit:
+
+```text
+GET /api/places/discover?provider=nol&q=...&offset=0
+```
+
+NOL uses the anonymous, read-only `SearchPois` operation. `offset` is NOL-only,
+must be nonnegative, and is sent as the upstream `from` value. Every NOL keyword
+request has a fixed page size of 20, matching the captured `0`, `20`, `40`
+pagination workflow, and returns up to 20 results. Clients should offer "load
+more" only when the returned page has 20 items. NOL keyword results are
+score-ranked; optional `lat`/`lng` are accepted
+for request-shape compatibility but do not change NOL keyword ranking.
+
+Regional candidates use:
+
+```text
+GET /api/places/region-recommendations?lat=...&lng=...&radiusKm=...&areaName=...
+```
+
+`radiusKm` is required, must be greater than 0, and has an API maximum of 50 km.
+The NOL upstream does not document a maximum; 50 km is this API's fair-use and
+result-quality bound. The nearby branch requests a 20-item NOL pool, then the
+API verifies every returned coordinate is within `radiusKm`. Live anonymous
+validation on 2026-11-30 confirmed that `lat`/`lon`/`distance` works with
+`sortBy=distance`; the same distance request with `sortBy=score` returned an
+upstream GraphQL error, so score ranking is reserved for text searches.
+
+`areaName` is optional (2-80 characters). Omit it for areas no wider than 50 km
+to minimize upstream calls. For wider polygons, send `radiusKm=50` plus the
+display area name. The API then adds one bounded 20-item score-ranked text
+search, merges and deduplicates it with nearby candidates, and intentionally
+does not discard area-name matches outside the 50 km circle. The frontend must
+apply exact point-in-polygon containment before display; `areaName` search may
+contain text matches outside the selected polygon.
+
+Both NOL branches use the same result shape:
+
+```json
+{
+  "id": "nol:...",
+  "name": "...",
+  "address": null,
+  "areaName": "...",
+  "primaryType": "food|coffee|bar|culture|nature|shopping|stay|other",
+  "latitude": 0,
+  "longitude": 0,
+  "rating": 4.6,
+  "reviewCount": 7
+}
+```
+
+NOL search does not provide a street address, so `address` remains `null`;
+`areaName` is display metadata and must not be promoted to an address. Rating
+and review count are optional. Region results make one best-effort public review
+summary lookup and use it to rank reviewed candidates; candidates still return
+when review enrichment fails.
 
 The default `TRAVEL_PLACE_DISCOVERY_URL=https://photon.komoot.io/api` uses
 Photon's public demo service. Its operator permits reasonable project use but
@@ -62,7 +125,16 @@ does not guarantee availability and may throttle extensive traffic. The API
 therefore applies a short timeout, a bounded in-memory TTL cache, a per-account
 request limit, and an application-wide upstream-miss limit. Configure a private
 Photon-compatible endpoint before higher-volume or availability-sensitive use;
-all discovery settings are listed in `.env.example`.
+all discovery settings are listed in `.env.example`. The NOL provider reuses
+the same timeout, cache, result-miss, and per-account fair-use settings and never
+accepts an upstream URL or GraphQL body from clients.
+
+The observed NOL Day 1 recommendation and trip-plan operations require a trip
+ID from a logged-in personalized flow. No documented, legitimately public
+shared-trip API was found, so this service does not expose a trip/day endpoint
+or attempt arbitrary trip IDs. Travel authentication alone does not grant NOL
+trip access. A separate endpoint requires a verified public-share contract from
+NOL before it can be implemented without NOL credentials.
 
 ## Authorization model
 

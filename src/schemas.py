@@ -142,6 +142,9 @@ class PlaceDiscoveryResult(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     primaryType: str | None = None
+    areaName: str | None = None
+    rating: float | None = Field(default=None, ge=0, le=5)
+    reviewCount: int | None = Field(default=None, ge=0)
 
 
 class TripWindow(BaseModel):

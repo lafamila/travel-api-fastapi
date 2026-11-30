@@ -2,22 +2,28 @@ from __future__ import annotations
 
 import asyncio
 from http.client import IncompleteRead
+import json
 import socket
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from src.auth_utils import get_current_user
-from src.routers.places import discover_places, router
+from src.routers.places import (
+    discover_places,
+    get_region_recommendations,
+    router,
+)
 from src.schemas import PlaceDiscoveryResult
 from src.services.place_discovery import (
     PlaceDiscoveryRateLimitError,
     PlaceDiscoveryService,
     PlaceDiscoveryTimeoutError,
     PlaceDiscoveryUnavailableError,
+    NolPlaceDiscoveryService,
 )
 
 
@@ -60,6 +66,81 @@ PHOTON_RESPONSE = b"""
   ]
 }
 """
+
+NOL_POIS = {
+    "data": {
+        "pois": [
+            {
+                "id": "poi-near",
+                "type": "restaurant",
+                "categories": [{"name": "카페/디저트"}],
+                "source": {
+                    "names": {
+                        "primary": "카페숍",
+                        "ko": "다른 이름",
+                    },
+                    "geolocation": {
+                        "type": "Point",
+                        "coordinates": [130.5555641, 31.5914152],
+                    },
+                },
+                "geoMetadata": {"areas": [{"name": "가고시마"}]},
+            },
+            {
+                "id": "poi-reviewed",
+                "type": "attraction",
+                "categories": [{"name": "쇼핑"}],
+                "source": {
+                    "names": {"ko": "특산품 마켓"},
+                    "geolocation": {
+                        "type": "Point",
+                        "coordinates": [130.556, 31.592],
+                    },
+                },
+                "geoMetadata": {"areas": [{"name": "가고시마"}]},
+            },
+            {
+                "id": "poi-outside",
+                "type": "hotel",
+                "categories": [],
+                "source": {
+                    "names": {"en": "Far Hotel"},
+                    "geolocation": {
+                        "type": "Point",
+                        "coordinates": [139.7671, 35.6812],
+                    },
+                },
+                "geoMetadata": {"areas": [{"name": "도쿄"}]},
+            },
+        ]
+    }
+}
+NOL_REVIEWS = {
+    "data": {
+        "mgetNolReviewResourceBoards": [
+            {
+                "resourceId": "poi-near",
+                "resourceType": "restaurant",
+                "reviewsCount": 0,
+                "averageRating": 0,
+            },
+            {
+                "resourceId": "poi-reviewed",
+                "resourceType": "attraction",
+                "reviewsCount": 8,
+                "averageRating": 4.6,
+            },
+        ]
+    }
+}
+NOL_AREA_POIS = {
+    "data": {
+        "pois": [
+            NOL_POIS["data"]["pois"][1],
+            NOL_POIS["data"]["pois"][2],
+        ]
+    }
+}
 
 
 class PlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -199,6 +280,205 @@ class PlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
             _service(endpoint_url="https://user:secret@example.test/api")
 
 
+class NolPlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_maps_keyword_search_without_fabricating_an_address(self) -> None:
+        requests = []
+
+        def opener(request, *, timeout):
+            requests.append((request, timeout))
+            return _Response(json.dumps(NOL_POIS).encode())
+
+        service = _nol_service(opener=opener)
+        results = await service.discover(
+            query="카페",
+            requester_id="account-1",
+            offset=20,
+        )
+
+        self.assertEqual(len(requests), 1)
+        request, timeout = requests[0]
+        body = json.loads(request.data)
+        self.assertEqual(request.full_url, "https://nol.example.test/graphql")
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(request.get_header("User-agent"), "test-agent")
+        self.assertEqual(timeout, 2.5)
+        self.assertEqual(body["operationName"], "SearchPois")
+        self.assertEqual(body["variables"]["keyword"], "카페")
+        self.assertEqual(body["variables"]["from"], 20)
+        self.assertEqual(body["variables"]["size"], 20)
+        self.assertEqual(body["variables"]["sortBy"], "score")
+        self.assertNotIn("lat", body["variables"])
+        self.assertEqual(results[0].id, "nol:poi-near")
+        self.assertEqual(results[0].name, "카페숍")
+        self.assertIsNone(results[0].address)
+        self.assertEqual(results[0].areaName, "가고시마")
+        self.assertEqual(results[0].primaryType, "coffee")
+        self.assertEqual(results[1].primaryType, "shopping")
+        self.assertEqual(results[2].primaryType, "stay")
+
+    async def test_keyword_search_is_cached_across_location_hints(self) -> None:
+        calls = []
+
+        def opener(*_args, **_kwargs):
+            calls.append(True)
+            return _Response(json.dumps(NOL_POIS).encode())
+
+        service = _nol_service(opener=opener)
+        await service.discover(
+            query="카페",
+            requester_id="account-1",
+            latitude=31.5,
+            longitude=130.5,
+            offset=0,
+        )
+        await service.discover(
+            query="카페",
+            requester_id="account-2",
+            latitude=37.5,
+            longitude=127.0,
+            offset=0,
+        )
+
+        self.assertEqual(len(calls), 1)
+
+    async def test_keyword_offsets_use_separate_cache_entries(self) -> None:
+        calls = []
+
+        def opener(*_args, **_kwargs):
+            calls.append(True)
+            return _Response(json.dumps(NOL_POIS).encode())
+
+        service = _nol_service(opener=opener)
+        await service.discover(query="카페", requester_id="account-1", offset=0)
+        await service.discover(query="카페", requester_id="account-1", offset=20)
+
+        self.assertEqual(len(calls), 2)
+
+    async def test_region_search_enforces_radius_and_enriches_ranking(self) -> None:
+        requests = []
+        responses = [NOL_POIS, NOL_REVIEWS]
+
+        def opener(request, *, timeout):
+            requests.append(json.loads(request.data))
+            return _Response(json.dumps(responses.pop(0)).encode())
+
+        service = _nol_service(opener=opener)
+        results = await service.region_recommendations(
+            requester_id="account-1",
+            latitude=31.5914152,
+            longitude=130.5555641,
+            radius_km=2,
+            area_name=None,
+        )
+
+        self.assertEqual(len(requests), 2)
+        search_variables = requests[0]["variables"]
+        self.assertEqual(search_variables["keyword"], "")
+        self.assertEqual(search_variables["sortBy"], "distance")
+        self.assertEqual(search_variables["distance"], "2km")
+        self.assertEqual(requests[1]["operationName"], "GetNolReviewResourceBoards")
+        self.assertEqual([result.id for result in results], [
+            "nol:poi-reviewed",
+            "nol:poi-near",
+        ])
+        self.assertEqual(results[0].rating, 4.6)
+        self.assertEqual(results[0].reviewCount, 8)
+        self.assertIsNone(results[1].rating)
+        self.assertEqual(results[1].reviewCount, 0)
+        self.assertNotIn("nol:poi-outside", [result.id for result in results])
+
+    async def test_region_search_keeps_candidates_when_review_lookup_fails(
+        self,
+    ) -> None:
+        calls = 0
+
+        def opener(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return _Response(json.dumps(NOL_POIS).encode())
+            raise socket.timeout()
+
+        service = _nol_service(opener=opener)
+        results = await service.region_recommendations(
+            requester_id="account-1",
+            latitude=31.5914152,
+            longitude=130.5555641,
+            radius_km=2,
+            area_name=None,
+        )
+
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(result.rating is None for result in results))
+        self.assertTrue(all(result.reviewCount is None for result in results))
+
+    async def test_area_search_is_merged_without_radius_pruning(self) -> None:
+        requests = []
+        responses = [NOL_POIS, NOL_AREA_POIS, NOL_REVIEWS]
+
+        def opener(request, *, timeout):
+            requests.append(json.loads(request.data))
+            return _Response(json.dumps(responses.pop(0)).encode())
+
+        service = _nol_service(opener=opener)
+        results = await service.region_recommendations(
+            requester_id="account-1",
+            latitude=31.5914152,
+            longitude=130.5555641,
+            radius_km=2,
+            area_name="가고시마",
+        )
+
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0]["variables"]["size"], 20)
+        self.assertEqual(requests[1]["variables"]["keyword"], "가고시마")
+        self.assertEqual(requests[1]["variables"]["size"], 20)
+        self.assertEqual(requests[1]["variables"]["sortBy"], "score")
+        self.assertEqual(
+            len(requests[2]["variables"]["resources"]),
+            3,
+        )
+        self.assertIn("nol:poi-outside", [result.id for result in results])
+
+    async def test_area_search_failure_falls_back_to_nearby_results(self) -> None:
+        calls = 0
+
+        def opener(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return _Response(json.dumps(NOL_POIS).encode())
+            if calls == 2:
+                return _Response(b'{"errors":[{"message":"temporary"}]}')
+            return _Response(json.dumps(NOL_REVIEWS).encode())
+
+        service = _nol_service(opener=opener)
+        results = await service.region_recommendations(
+            requester_id="account-1",
+            latitude=31.5914152,
+            longitude=130.5555641,
+            radius_km=2,
+            area_name="가고시마",
+        )
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(
+            {result.id for result in results},
+            {"nol:poi-near", "nol:poi-reviewed"},
+        )
+
+    async def test_graphql_errors_are_unavailable(self) -> None:
+        service = _nol_service(
+            opener=lambda *_args, **_kwargs: _Response(
+                b'{"errors":[{"message":"Unexpected error"}],"data":null}'
+            )
+        )
+
+        with self.assertRaises(PlaceDiscoveryUnavailableError):
+            await service.discover(query="카페", requester_id="account-1")
+
+
 class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_route_passes_authenticated_account_and_normalized_query(
         self,
@@ -273,6 +553,57 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.status_code, 429)
         self.assertEqual(raised.exception.headers, {"Retry-After": "60"})
 
+    async def test_route_dispatches_explicit_nol_provider(self) -> None:
+        service = AsyncMock()
+        service.discover.return_value = []
+
+        with patch(
+            "src.routers.places.get_nol_place_discovery_service",
+            return_value=service,
+        ):
+            result = await discover_places(
+                q="  카페  ",
+                lat=None,
+                lng=None,
+                provider="nol",
+                offset=20,
+                user={"account_id": "account-7"},
+            )
+
+        self.assertEqual(result, [])
+        service.discover.assert_awaited_once_with(
+            query="카페",
+            requester_id="account-7",
+            latitude=None,
+            longitude=None,
+            offset=20,
+        )
+
+    async def test_region_route_passes_authenticated_account(self) -> None:
+        service = AsyncMock()
+        service.region_recommendations.return_value = []
+
+        with patch(
+            "src.routers.places.get_nol_place_discovery_service",
+            return_value=service,
+        ):
+            result = await get_region_recommendations(
+                lat=31.59,
+                lng=130.55,
+                radiusKm=5,
+                areaName="  가고시마  ",
+                user={"account_id": "account-8"},
+            )
+
+        self.assertEqual(result, [])
+        service.region_recommendations.assert_awaited_once_with(
+            requester_id="account-8",
+            latitude=31.59,
+            longitude=130.55,
+            radius_km=5,
+            area_name="가고시마",
+        )
+
     def test_route_is_static_and_uses_current_user_dependency(self) -> None:
         discover_route = next(
             route for route in router.routes if route.path == "/api/places/discover"
@@ -287,6 +618,60 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             get_current_user,
             [dependency.call for dependency in discover_route.dependant.dependencies],
         )
+        self.assertTrue(discover_route.response_model_exclude_unset)
+        region_route = next(
+            route
+            for route in router.routes
+            if route.path == "/api/places/region-recommendations"
+        )
+        self.assertLess(
+            router.routes.index(region_route), router.routes.index(dynamic_route)
+        )
+        self.assertIn(
+            get_current_user,
+            [dependency.call for dependency in region_route.dependant.dependencies],
+        )
+        self.assertTrue(region_route.response_model_exclude_unset)
+
+    async def test_photon_rejects_nol_offset(self) -> None:
+        with self.assertRaises(HTTPException) as raised:
+            await discover_places(
+                q="Tokyo",
+                lat=None,
+                lng=None,
+                provider="photon",
+                offset=20,
+                user={"account_id": "account-1"},
+            )
+        self.assertEqual(raised.exception.status_code, 422)
+
+    def test_provider_and_region_parameter_bounds_are_documented(self) -> None:
+        app = FastAPI()
+        app.include_router(router)
+        schema = app.openapi()
+        discover_parameters = {
+            parameter["name"]: parameter["schema"]
+            for parameter in schema["paths"]["/api/places/discover"]["get"][
+                "parameters"
+            ]
+        }
+        region_parameters = {
+            parameter["name"]: parameter["schema"]
+            for parameter in schema["paths"][
+                "/api/places/region-recommendations"
+            ]["get"]["parameters"]
+        }
+
+        self.assertEqual(discover_parameters["provider"]["enum"], ["photon", "nol"])
+        self.assertEqual(discover_parameters["offset"]["minimum"], 0)
+        self.assertEqual(region_parameters["radiusKm"]["exclusiveMinimum"], 0)
+        self.assertEqual(region_parameters["radiusKm"]["maximum"], 50)
+        area_name_schema = next(
+            option
+            for option in region_parameters["areaName"]["anyOf"]
+            if option.get("type") == "string"
+        )
+        self.assertEqual(area_name_schema["maxLength"], 80)
 
 
 def _service(**overrides) -> PlaceDiscoveryService:
@@ -302,6 +687,21 @@ def _service(**overrides) -> PlaceDiscoveryService:
     }
     options.update(overrides)
     return PlaceDiscoveryService(**options)
+
+
+def _nol_service(**overrides) -> NolPlaceDiscoveryService:
+    options = {
+        "endpoint_url": "https://nol.example.test/graphql",
+        "user_agent": "test-agent",
+        "timeout_seconds": 2.5,
+        "result_limit": 6,
+        "cache_ttl_seconds": 900,
+        "cache_max_entries": 16,
+        "user_rate_limit_per_minute": 20,
+        "upstream_rate_limit_per_minute": 20,
+    }
+    options.update(overrides)
+    return NolPlaceDiscoveryService(**options)
 
 
 if __name__ == "__main__":
