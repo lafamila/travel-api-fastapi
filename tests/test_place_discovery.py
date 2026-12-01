@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 from http.client import IncompleteRead
 import json
+import math
 import socket
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, HTTPException
@@ -185,6 +188,32 @@ NOL_AREA_POIS = {
         ]
     }
 }
+
+
+def _nol_poi(
+    poi_id: str,
+    latitude: float,
+    longitude: float,
+    *,
+    resource_type: str = "attraction",
+) -> dict:
+    return {
+        "id": poi_id,
+        "type": resource_type,
+        "categories": [],
+        "source": {
+            "names": {"primary": poi_id},
+            "geolocation": {
+                "type": "Point",
+                "coordinates": [longitude, latitude],
+            },
+        },
+        "geoMetadata": {"areas": [{"name": "test-area"}]},
+    }
+
+
+def _nol_payload(*pois: dict) -> dict:
+    return {"data": {"pois": list(pois)}}
 
 
 class PlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -645,6 +674,239 @@ class NolPlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
             {"nol:poi-near", "nol:poi-reviewed"},
         )
 
+    async def test_multi_anchor_search_deduplicates_and_round_robins_buckets(
+        self,
+    ) -> None:
+        requests = []
+        primary_payload = _nol_payload(
+            _nol_poi("station", 31.0, 130.01),
+            _nol_poi("primary-second", 31.0, 130.02),
+            _nol_poi("shared", 31.0, 130.03),
+        )
+        secondary_payload = _nol_payload(
+            _nol_poi("secondary", 31.0, 130.19),
+            _nol_poi("shared", 31.0, 130.03),
+        )
+        reviews = {
+            "station": (100, 4.9),
+            "primary-second": (20, 4.8),
+            "shared": (2, 3.0),
+            "secondary": (1, 4.0),
+        }
+
+        def opener(request, *, timeout):
+            body = json.loads(request.data)
+            requests.append(body)
+            if body["operationName"] == "GetNolReviewResourceBoards":
+                boards = [
+                    {
+                        "resourceId": resource["resourceId"],
+                        "resourceType": resource["resourceType"],
+                        "reviewsCount": reviews[resource["resourceId"]][0],
+                        "averageRating": reviews[resource["resourceId"]][1],
+                    }
+                    for resource in body["variables"]["resources"]
+                ]
+                return _Response(
+                    json.dumps(
+                        {"data": {"mgetNolReviewResourceBoards": boards}}
+                    ).encode()
+                )
+            payload = (
+                primary_payload
+                if body["variables"]["lon"] == "130.0000000"
+                else secondary_payload
+            )
+            return _Response(json.dumps(payload).encode())
+
+        service = _nol_service(opener=opener)
+        results = await service.region_recommendations(
+            requester_id="account-1",
+            latitude=31,
+            longitude=130,
+            radius_km=30,
+            points=((31, 130.2),),
+        )
+
+        self.assertEqual([result.id for result in results[:2]], [
+            "nol:station",
+            "nol:secondary",
+        ])
+        self.assertEqual(
+            {result.id for result in results},
+            {
+                "nol:station",
+                "nol:primary-second",
+                "nol:shared",
+                "nol:secondary",
+            },
+        )
+        self.assertEqual(len(results), 4)
+        search_requests = [
+            request
+            for request in requests
+            if request["operationName"] == "SearchPois"
+        ]
+        self.assertEqual(len(search_requests), 2)
+        self.assertTrue(
+            all(request["variables"]["size"] == 20 for request in search_requests)
+        )
+
+    async def test_review_enrichment_uses_batches_of_at_most_thirty(self) -> None:
+        batch_sizes = []
+
+        def opener(request, *, timeout):
+            body = json.loads(request.data)
+            batch_sizes.append(len(body["variables"]["resources"]))
+            return _Response(
+                b'{"data":{"mgetNolReviewResourceBoards":[]}}'
+            )
+
+        results = [
+            PlaceDiscoveryResult(
+                id=f"nol:poi-{index}",
+                name=f"POI {index}",
+                address=None,
+                latitude=0,
+                longitude=0,
+            )
+            for index in range(65)
+        ]
+        resource_types = {
+            f"poi-{index}": "attraction" for index in range(65)
+        }
+
+        summaries = await _nol_service(
+            opener=opener,
+        )._fetch_review_summaries(results, resource_types)
+
+        self.assertEqual(summaries, {})
+        self.assertEqual(sorted(batch_sizes), [5, 30, 30])
+
+    async def test_multi_anchor_partial_failure_keeps_successful_candidates(
+        self,
+    ) -> None:
+        def opener(request, *, timeout):
+            body = json.loads(request.data)
+            if body["operationName"] == "GetNolReviewResourceBoards":
+                return _Response(
+                    b'{"data":{"mgetNolReviewResourceBoards":[]}}'
+                )
+            if body["variables"]["lon"] == "130.2000000":
+                raise socket.timeout()
+            return _Response(
+                json.dumps(_nol_payload(_nol_poi("primary", 31, 130))).encode()
+            )
+
+        results = await _nol_service(opener=opener).region_recommendations(
+            requester_id="account-1",
+            latitude=31,
+            longitude=130,
+            radius_km=30,
+            points=((31, 130.2),),
+        )
+
+        self.assertEqual([result.id for result in results], ["nol:primary"])
+
+    async def test_multi_anchor_rate_limit_is_never_hidden_by_partial_success(
+        self,
+    ) -> None:
+        def opener(request, *, timeout):
+            body = json.loads(request.data)
+            if body["variables"]["lon"] == "130.2000000":
+                raise HTTPError(request.full_url, 429, "limited", {}, None)
+            return _Response(
+                json.dumps(_nol_payload(_nol_poi("primary", 31, 130))).encode()
+            )
+
+        with self.assertRaises(PlaceDiscoveryRateLimitError):
+            await _nol_service(opener=opener).region_recommendations(
+                requester_id="account-1",
+                latitude=31,
+                longitude=130,
+                radius_km=30,
+                points=((31, 130.2),),
+            )
+
+    async def test_optional_region_calls_propagate_rate_limits(self) -> None:
+        def area_limited_opener(request, *, timeout):
+            body = json.loads(request.data)
+            if body["variables"]["keyword"]:
+                raise HTTPError(request.full_url, 429, "limited", {}, None)
+            return _Response(json.dumps(NOL_POIS).encode())
+
+        with self.assertRaises(PlaceDiscoveryRateLimitError):
+            await _nol_service(
+                opener=area_limited_opener
+            ).region_recommendations(
+                requester_id="account-1",
+                latitude=31.5914152,
+                longitude=130.5555641,
+                radius_km=2,
+                area_name="가고시마",
+            )
+
+        def reviews_limited_opener(request, *, timeout):
+            body = json.loads(request.data)
+            if body["operationName"] == "GetNolReviewResourceBoards":
+                raise HTTPError(request.full_url, 429, "limited", {}, None)
+            return _Response(json.dumps(NOL_POIS).encode())
+
+        with self.assertRaises(PlaceDiscoveryRateLimitError):
+            await _nol_service(
+                opener=reviews_limited_opener
+            ).region_recommendations(
+                requester_id="account-1",
+                latitude=31.5914152,
+                longitude=130.5555641,
+                radius_km=2,
+            )
+
+    async def test_multi_anchor_requests_are_bounded_and_point_sets_coalesce(
+        self,
+    ) -> None:
+        lock = threading.Lock()
+        calls = 0
+        active = 0
+        max_active = 0
+
+        def opener(request, *, timeout):
+            nonlocal calls, active, max_active
+            with lock:
+                calls += 1
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return _Response(json.dumps(_nol_payload()).encode())
+
+        service = _nol_service(opener=opener)
+        arguments = {
+            "latitude": 31,
+            "longitude": 130,
+            "radius_km": 5,
+            "points": ((31.4, 130.4), (31.2, 130.2), (31.3, 130.3), (31.1, 130.1)),
+        }
+        await asyncio.gather(
+            service.region_recommendations(requester_id="account-1", **arguments),
+            service.region_recommendations(
+                requester_id="account-2",
+                **{**arguments, "points": tuple(reversed(arguments["points"]))},
+            ),
+        )
+
+        self.assertEqual(calls, 5)
+        self.assertLessEqual(max_active, 3)
+        await service.region_recommendations(
+            requester_id="account-3",
+            latitude=31,
+            longitude=130,
+            radius_km=5,
+            points=((31.5, 130.5),),
+        )
+        self.assertEqual(calls, 7)
+
     async def test_graphql_errors_are_unavailable(self) -> None:
         service = _nol_service(
             opener=lambda *_args, **_kwargs: _Response(
@@ -780,6 +1042,72 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             radius_km=5,
             area_name="가고시마",
         )
+
+    async def test_region_route_parses_normalizes_and_deduplicates_points(
+        self,
+    ) -> None:
+        service = AsyncMock()
+        service.region_recommendations.return_value = []
+
+        with patch(
+            "src.routers.places.get_nol_place_discovery_service",
+            return_value=service,
+        ):
+            await get_region_recommendations(
+                lat=31.59,
+                lng=130.55,
+                radiusKm=5,
+                areaName=None,
+                point=[
+                    "+31.59000001,+130.55000001",
+                    "-0,+0",
+                    "-0.0,0.0",
+                ],
+                user={"account_id": "account-8"},
+            )
+
+        service.region_recommendations.assert_awaited_once_with(
+            requester_id="account-8",
+            latitude=31.59,
+            longitude=130.55,
+            radius_km=5,
+            area_name=None,
+            points=((0.0, 0.0),),
+        )
+
+    async def test_region_route_rejects_invalid_or_excessive_points(self) -> None:
+        cases = (
+            ["1,1", "2,2", "3,3", "4,4", "5,5"],
+            ["nan,1"],
+            ["91,1"],
+            ["1,181"],
+            ["1"],
+            ["north,1"],
+        )
+        for points in cases:
+            with self.subTest(points=points), self.assertRaises(
+                HTTPException
+            ) as raised:
+                await get_region_recommendations(
+                    lat=31.59,
+                    lng=130.55,
+                    radiusKm=5,
+                    areaName=None,
+                    point=points,
+                    user={"account_id": "account-8"},
+                )
+            self.assertEqual(raised.exception.status_code, 422)
+
+        with self.assertRaises(HTTPException) as raised:
+            await get_region_recommendations(
+                lat=math.nan,
+                lng=130.55,
+                radiusKm=5,
+                areaName=None,
+                point=None,
+                user={"account_id": "account-8"},
+            )
+        self.assertEqual(raised.exception.status_code, 422)
 
     async def test_reverse_address_route_passes_authenticated_account(self) -> None:
         service = AsyncMock()
@@ -927,6 +1255,12 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(discover_parameters["offset"]["minimum"], 0)
         self.assertEqual(region_parameters["radiusKm"]["exclusiveMinimum"], 0)
         self.assertEqual(region_parameters["radiusKm"]["maximum"], 50)
+        point_schema = next(
+            option
+            for option in region_parameters["point"]["anyOf"]
+            if option.get("type") == "array"
+        )
+        self.assertEqual(point_schema["maxItems"], 4)
         self.assertEqual(reverse_parameters["lat"]["minimum"], -90)
         self.assertEqual(reverse_parameters["lat"]["maximum"], 90)
         self.assertEqual(reverse_parameters["lng"]["minimum"], -180)

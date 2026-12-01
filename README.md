@@ -81,21 +81,52 @@ Regional candidates use:
 GET /api/places/region-recommendations?lat=...&lng=...&radiusKm=...&areaName=...
 ```
 
+The compatible multi-anchor form repeats `point=lat,lng`:
+
+```text
+GET /api/places/region-recommendations?lat=...&lng=...&radiusKm=...&point=...,...&point=...,...&areaName=...
+```
+
+`lat`/`lng` remain the required primary anchor. Up to four `point` values may be
+added, for at most five anchors total. Coordinates accept signed decimal values,
+must be finite, and use latitude `[-90, 90]` and longitude `[-180, 180]` bounds.
+The API rejects malformed values and more than four repeated values. It
+normalizes coordinates to seven decimal places, removes duplicates including
+the primary anchor, and canonicalizes additional-point order for stable caching.
+
 `radiusKm` is required, must be greater than 0, and has an API maximum of 50 km.
 The NOL upstream does not document a maximum; 50 km is this API's fair-use and
-result-quality bound. The nearby branch requests a 20-item NOL pool, then the
-API verifies every returned coordinate is within `radiusKm`. Live anonymous
+result-quality bound. Each anchor requests a 20-item NOL pool, then the API
+verifies every returned coordinate is within `radiusKm` of that anchor. Results
+from all anchors are merged and deduplicated by NOL ID. Live anonymous
 validation on 2026-11-30 confirmed that `lat`/`lon`/`distance` works with
 `sortBy=distance`; the same distance request with `sortBy=score` returned an
 upstream GraphQL error, so score ranking is reserved for text searches.
 
-`areaName` is optional (2-80 characters). Omit it for areas no wider than 50 km
-to minimize upstream calls. For wider polygons, send `radiusKm=50` plus the
-display area name. The API then adds one bounded 20-item score-ranked text
-search, merges and deduplicates it with nearby candidates, and intentionally
-does not discard area-name matches outside the 50 km circle. The frontend must
-apply exact point-in-polygon containment before display; `areaName` search may
-contain text matches outside the selected polygon.
+`areaName` is optional (2-80 characters). The web client includes an eligible
+area name when a user explicitly selects a region, but omits it on automatic
+map refreshes, where the new viewport determines the anchors and radius.
+When a name is supplied, the API adds one bounded 20-item score-ranked text
+search for the whole request, merges and deduplicates it with nearby candidates,
+and intentionally does not discard area-name matches outside the search circles.
+The frontend must apply exact point-in-polygon containment before display;
+`areaName` search may contain text matches outside the selected polygon.
+
+Single-anchor ordering remains review score, distance, then ID. Multi-anchor
+ordering assigns every candidate to its nearest anchor, sorts each anchor bucket
+by the same review score/distance/ID rule, and round-robins the buckets. This
+keeps all candidates while allowing the first page to represent different
+anchors even when the highest-scoring station has several nearby results.
+
+Cold multi-anchor requests run at most three NOL calls concurrently. Every
+actual upstream call consumes the upstream fair-use budget. A worst-case request
+is bounded to five nearby searches, one optional area-name search, and four
+review calls: review resources are split into batches of at most 30. Non-rate
+failures from individual anchors are tolerated when another anchor succeeds;
+area-name and review enrichment remain best effort. Any upstream or local 429 is
+returned as 429 instead of being hidden by partial results. Normalized anchor
+sets have TTL/LRU caching and in-flight coalescing; reordered additional points
+share an entry, while genuinely different point sets do not collide.
 
 Both NOL branches use the same result shape:
 
@@ -120,9 +151,9 @@ CDN links for the square preview and larger photo. Both fields are nullable.
 
 NOL search does not provide a street address, so `address` remains `null`;
 `areaName` is display metadata and must not be promoted to an address. Rating
-and review count are optional. Region results make one best-effort public review
-summary lookup and use it to rank reviewed candidates; candidates still return
-when review enrichment fails.
+and review count are optional. Region results make bounded, best-effort public
+review summary lookups and use them to rank reviewed candidates; candidates
+still return when non-rate-limit review enrichment fails.
 
 The anonymous, user-facing search/detail flow was checked again on 2026-12-01.
 `SearchPois("호시노 커피")` returned POI ID

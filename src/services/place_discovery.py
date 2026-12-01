@@ -8,7 +8,7 @@ import json
 import math
 import socket
 import time
-from typing import Callable
+from typing import Awaitable, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -31,6 +31,9 @@ RATE_WINDOW_SECONDS = 60.0
 NOL_GRAPHQL_URL = "https://tour.yanolja.com/nol-api/graphql"
 NOL_KEYWORD_PAGE_SIZE = 20
 NOL_REGION_POOL_SIZE = 20
+NOL_REVIEW_BATCH_SIZE = 30
+NOL_REGION_MAX_ADDITIONAL_POINTS = 4
+NOL_REGION_MAX_CONCURRENCY = 3
 NOL_POI_TYPES = ["attraction", "hotel", "restaurant"]
 NOL_SEARCH_QUERY = """\
 query SearchPois(
@@ -138,6 +141,9 @@ class PlaceDiscoveryService:
             tuple[float, float],
             asyncio.Task[str | None],
         ] = {}
+        self._region_request_semaphore = asyncio.Semaphore(
+            NOL_REGION_MAX_CONCURRENCY
+        )
 
     async def discover(
         self,
@@ -213,6 +219,31 @@ class PlaceDiscoveryService:
             self._inflight[cache_key] = task
             task.add_done_callback(
                 lambda completed, key=cache_key: self._finish_inflight(key, completed)
+            )
+        results = await asyncio.shield(task)
+        return [item.model_copy() for item in results]
+
+    async def _discover_async_cached(
+        self,
+        *,
+        cache_key: tuple[str, float | None, float | None],
+        requester_id: str,
+        fetcher: Callable[[], Awaitable[list[PlaceDiscoveryResult]]],
+    ) -> list[PlaceDiscoveryResult]:
+        now = self._clock()
+        self._enforce_user_rate_limit(requester_id, now)
+        cached = self._get_cached(cache_key, now)
+        if cached is not None:
+            return [item.model_copy() for item in cached]
+
+        task = self._inflight.get(cache_key)
+        if task is None:
+            task = asyncio.create_task(fetcher())
+            self._inflight[cache_key] = task
+            task.add_done_callback(
+                lambda completed, key=cache_key: self._finish_inflight(
+                    key, completed
+                )
             )
         results = await asyncio.shield(task)
         return [item.model_copy() for item in results]
@@ -640,20 +671,38 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         longitude: float,
         radius_km: float,
         area_name: str | None = None,
+        points: tuple[tuple[float, float], ...] = (),
     ) -> list[PlaceDiscoveryResult]:
-        return await self._discover_cached(
-            cache_key=(
+        anchors = normalize_region_anchors(latitude, longitude, points)
+        if len(anchors) == 1:
+            cache_key = (
                 json.dumps(
                     ["region", radius_km, (area_name or "").casefold()],
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ),
-                round(latitude, 4),
-                round(longitude, 4),
-            ),
+                round(anchors[0][0], 4),
+                round(anchors[0][1], 4),
+            )
+        else:
+            cache_key = (
+                json.dumps(
+                    [
+                        "region-points",
+                        radius_km,
+                        (area_name or "").casefold(),
+                        [list(anchor) for anchor in anchors],
+                    ],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                None,
+                None,
+            )
+        return await self._discover_async_cached(
+            cache_key=cache_key,
             requester_id=requester_id,
-            fetcher=self._fetch_region,
-            fetch_args=(latitude, longitude, radius_km, area_name),
+            fetcher=lambda: self._fetch_region(anchors, radius_km, area_name),
         )
 
     def _fetch_keyword(
@@ -674,43 +723,40 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         )
         return _parse_nol_pois(payload, NOL_KEYWORD_PAGE_SIZE)
 
-    def _fetch_region(
+    async def _fetch_region(
         self,
-        latitude: float,
-        longitude: float,
+        anchors: tuple[tuple[float, float], ...],
         radius_km: float,
         area_name: str | None,
     ) -> list[PlaceDiscoveryResult]:
-        nearby_payload = self._post_graphql(
-            operation_name="SearchPois",
-            variables={
-                "keyword": "",
-                "types": NOL_POI_TYPES,
-                "from": 0,
-                "size": NOL_REGION_POOL_SIZE,
-                "sortBy": "distance",
-                "lat": f"{latitude:.7f}",
-                "lon": f"{longitude:.7f}",
-                "distance": f"{radius_km:g}km",
-            },
-            query=NOL_SEARCH_QUERY,
+        nearby_outcomes = await asyncio.gather(
+            *(
+                self._fetch_nearby_region(anchor, radius_km)
+                for anchor in anchors
+            ),
+            return_exceptions=True,
         )
-        nearby_results = [
-            result
-            for result in _parse_nol_pois(nearby_payload, NOL_REGION_POOL_SIZE)
-            if _distance_km(
-                latitude,
-                longitude,
-                result.latitude,
-                result.longitude,
-            )
-            <= radius_km
-        ]
-        payloads = [nearby_payload]
-        combined = {result.id: result for result in nearby_results}
+        payloads = []
+        combined: dict[str, PlaceDiscoveryResult] = {}
+        failures: list[PlaceDiscoveryError] = []
+        for outcome in nearby_outcomes:
+            if isinstance(outcome, PlaceDiscoveryRateLimitError):
+                raise outcome
+            if isinstance(outcome, PlaceDiscoveryError):
+                failures.append(outcome)
+                continue
+            if isinstance(outcome, BaseException):
+                raise outcome
+            payload, nearby_results = outcome
+            payloads.append(payload)
+            for result in nearby_results:
+                combined.setdefault(result.id, result)
+        if not payloads:
+            raise failures[0]
+
         if area_name:
             try:
-                area_payload = self._post_graphql(
+                area_payload = await self._post_graphql_bounded(
                     operation_name="SearchPois",
                     variables={
                         "keyword": area_name,
@@ -725,6 +771,8 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
                     area_payload,
                     NOL_REGION_POOL_SIZE,
                 )
+            except PlaceDiscoveryRateLimitError:
+                raise
             except PlaceDiscoveryError:
                 pass
             else:
@@ -736,7 +784,7 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         resource_types = {}
         for payload in payloads:
             resource_types.update(_nol_resource_types(payload))
-        review_summaries = self._fetch_review_summaries(
+        review_summaries = await self._fetch_review_summaries(
             results,
             resource_types,
         )
@@ -745,21 +793,42 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
             if summary is None:
                 continue
             result.reviewCount, result.rating = summary
-        return sorted(
-            results,
-            key=lambda result: (
-                -_review_rank(result),
-                _distance_km(
-                    latitude,
-                    longitude,
-                    result.latitude,
-                    result.longitude,
-                ),
-                result.id,
-            ),
-        )
+        return _sort_region_results(results, anchors)
 
-    def _fetch_review_summaries(
+    async def _fetch_nearby_region(
+        self,
+        anchor: tuple[float, float],
+        radius_km: float,
+    ) -> tuple[object, list[PlaceDiscoveryResult]]:
+        latitude, longitude = anchor
+        payload = await self._post_graphql_bounded(
+            operation_name="SearchPois",
+            variables={
+                "keyword": "",
+                "types": NOL_POI_TYPES,
+                "from": 0,
+                "size": NOL_REGION_POOL_SIZE,
+                "sortBy": "distance",
+                "lat": f"{latitude:.7f}",
+                "lon": f"{longitude:.7f}",
+                "distance": f"{radius_km:g}km",
+            },
+            query=NOL_SEARCH_QUERY,
+        )
+        results = [
+            result
+            for result in _parse_nol_pois(payload, NOL_REGION_POOL_SIZE)
+            if _distance_km(
+                latitude,
+                longitude,
+                result.latitude,
+                result.longitude,
+            )
+            <= radius_km
+        ]
+        return payload, results
+
+    async def _fetch_review_summaries(
         self,
         results: list[PlaceDiscoveryResult],
         resource_types: dict[str, str],
@@ -774,15 +843,47 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
                 )
         if not resources:
             return {}
-        try:
-            payload = self._post_graphql(
-                operation_name="GetNolReviewResourceBoards",
-                variables={"resources": resources},
-                query=NOL_REVIEWS_QUERY,
+        batches = [
+            resources[index : index + NOL_REVIEW_BATCH_SIZE]
+            for index in range(0, len(resources), NOL_REVIEW_BATCH_SIZE)
+        ]
+        outcomes = await asyncio.gather(
+            *(
+                self._post_graphql_bounded(
+                    operation_name="GetNolReviewResourceBoards",
+                    variables={"resources": batch},
+                    query=NOL_REVIEWS_QUERY,
+                )
+                for batch in batches
+            ),
+            return_exceptions=True,
+        )
+        summaries = {}
+        for outcome in outcomes:
+            if isinstance(outcome, PlaceDiscoveryRateLimitError):
+                raise outcome
+            if isinstance(outcome, PlaceDiscoveryError):
+                continue
+            if isinstance(outcome, BaseException):
+                raise outcome
+            summaries.update(_parse_nol_reviews(outcome))
+        return summaries
+
+    async def _post_graphql_bounded(
+        self,
+        *,
+        operation_name: str,
+        variables: dict,
+        query: str,
+    ) -> object:
+        async with self._region_request_semaphore:
+            self._enforce_upstream_rate_limit(self._clock())
+            return await asyncio.to_thread(
+                self._post_graphql,
+                operation_name=operation_name,
+                variables=variables,
+                query=query,
             )
-        except PlaceDiscoveryError:
-            return {}
-        return _parse_nol_reviews(payload)
 
     def _post_graphql(
         self,
@@ -1010,6 +1111,77 @@ def _distance_km(
         * math.sin(longitude_delta / 2) ** 2
     )
     return 6371.0088 * 2 * math.asin(math.sqrt(min(1.0, haversine)))
+
+
+def normalize_region_anchors(
+    latitude: float,
+    longitude: float,
+    points: tuple[tuple[float, float], ...] = (),
+) -> tuple[tuple[float, float], ...]:
+    if len(points) > NOL_REGION_MAX_ADDITIONAL_POINTS:
+        raise ValueError("at most 4 additional points are allowed")
+    anchors = []
+    for raw_latitude, raw_longitude in ((latitude, longitude), *points):
+        parsed_latitude = _coordinate(raw_latitude, -90, 90)
+        parsed_longitude = _coordinate(raw_longitude, -180, 180)
+        if parsed_latitude is None or parsed_longitude is None:
+            raise ValueError("point coordinates must be finite and within bounds")
+        anchor = (
+            round(parsed_latitude, 7) or 0.0,
+            round(parsed_longitude, 7) or 0.0,
+        )
+        anchors.append(anchor)
+    primary = anchors[0]
+    additional = sorted(set(anchors[1:]) - {primary})
+    return (primary, *additional)
+
+
+def _sort_region_results(
+    results: list[PlaceDiscoveryResult],
+    anchors: tuple[tuple[float, float], ...],
+) -> list[PlaceDiscoveryResult]:
+    if len(anchors) == 1:
+        latitude, longitude = anchors[0]
+        return sorted(
+            results,
+            key=lambda result: (
+                -_review_rank(result),
+                _distance_km(
+                    latitude,
+                    longitude,
+                    result.latitude,
+                    result.longitude,
+                ),
+                result.id,
+            ),
+        )
+
+    buckets: list[list[tuple[PlaceDiscoveryResult, float]]] = [
+        [] for _ in anchors
+    ]
+    for result in results:
+        distances = [
+            _distance_km(
+                latitude,
+                longitude,
+                result.latitude,
+                result.longitude,
+            )
+            for latitude, longitude in anchors
+        ]
+        bucket_index = min(range(len(anchors)), key=lambda index: distances[index])
+        buckets[bucket_index].append((result, distances[bucket_index]))
+    for bucket in buckets:
+        bucket.sort(
+            key=lambda item: (-_review_rank(item[0]), item[1], item[0].id)
+        )
+
+    ordered = []
+    for index in range(max((len(bucket) for bucket in buckets), default=0)):
+        for bucket in buckets:
+            if index < len(bucket):
+                ordered.append(bucket[index][0])
+    return ordered
 
 
 def _review_rank(result: PlaceDiscoveryResult) -> float:

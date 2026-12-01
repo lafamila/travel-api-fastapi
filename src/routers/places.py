@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -43,6 +44,7 @@ from ..services.place_discovery import (
     PlaceDiscoveryUnavailableError,
     get_nol_place_discovery_service,
     get_place_discovery_service,
+    normalize_region_anchors,
 )
 from ..services.storage import is_managed_object_url
 from ..utils import dump_json, generate_id, parse_json_list, to_mysql_datetime
@@ -363,6 +365,7 @@ async def get_region_recommendations(
     lng: Annotated[float, Query(ge=-180, le=180)],
     radiusKm: Annotated[float, Query(gt=0, le=50)],
     areaName: Annotated[str | None, Query(min_length=2, max_length=80)] = None,
+    point: Annotated[list[str] | None, Query(max_length=4)] = None,
     user: dict = Depends(get_current_user),
 ):
     area_name = None
@@ -380,13 +383,51 @@ async def get_region_recommendations(
                 status_code=422,
                 detail="areaName must contain at least 2 characters",
             )
+    raw_points = point or []
+    if len(raw_points) > 4:
+        raise HTTPException(
+            status_code=422,
+            detail="at most 4 additional points are allowed",
+        )
+    parsed_points = []
+    for value in raw_points:
+        parts = value.split(",")
+        if len(parts) != 2:
+            raise HTTPException(
+                status_code=422,
+                detail="point must use the format lat,lng",
+            )
+        try:
+            point_latitude, point_longitude = (
+                float(part.strip()) for part in parts
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail="point must contain numeric lat,lng coordinates",
+            ) from error
+        if not math.isfinite(point_latitude) or not math.isfinite(point_longitude):
+            raise HTTPException(
+                status_code=422,
+                detail="point coordinates must be finite",
+            )
+        parsed_points.append((point_latitude, point_longitude))
     try:
+        anchors = normalize_region_anchors(lat, lng, tuple(parsed_points))
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    try:
+        arguments = {
+            "requester_id": str(user["account_id"]),
+            "latitude": anchors[0][0],
+            "longitude": anchors[0][1],
+            "radius_km": radiusKm,
+            "area_name": area_name,
+        }
+        if len(anchors) > 1:
+            arguments["points"] = anchors[1:]
         return await get_nol_place_discovery_service().region_recommendations(
-            requester_id=str(user["account_id"]),
-            latitude=lat,
-            longitude=lng,
-            radius_km=radiusKm,
-            area_name=area_name,
+            **arguments,
         )
     except PlaceDiscoveryRateLimitError as error:
         raise HTTPException(
