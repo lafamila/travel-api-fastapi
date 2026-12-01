@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .services.course_contract import OUTPUT_FORMAT_VERSION
 
@@ -249,6 +249,31 @@ class SessionOidcStartRequest(BaseModel):
 
 class ServiceApplicationRequest(BaseModel):
     message: str | None = ""
+
+
+class _StrictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RegionTodoMemoBindingRequest(_StrictRequest):
+    key: str = Field(min_length=16, max_length=256)
+
+
+class RegionTodoMemoUpdateRequest(_StrictRequest):
+    content: str
+    baseRevision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class RegionTodoMemoBindingResponse(BaseModel):
+    connected: bool
+    linkId: str | None = None
+
+
+class RegionTodoMemoResponse(BaseModel):
+    id: str
+    title: str
+    content: str
+    revision: str
 
 
 class FriendRequestCreateRequest(BaseModel):

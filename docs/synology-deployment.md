@@ -57,6 +57,10 @@ TRAVEL_SESSION_COOKIE_SECURE=true
 TRAVEL_SESSION_COOKIE_SAMESITE=lax
 TRAVEL_SESSION_COOKIE_DOMAIN=
 TRAVEL_ENABLE_PLAYWRIGHT_FALLBACK=false
+TRAVEL_TODO_MEMO_ORIGIN=https://todo.lafamila.xyz
+TRAVEL_TODO_MEMO_ENCRYPTION_KEY=<FERNET_KEY>
+TRAVEL_TODO_MEMO_TRUSTED_ORIGINS=https://map.lafamila.xyz
+TRAVEL_TODO_MEMO_TIMEOUT_SECONDS=10
 TRAVEL_PLACE_DISCOVERY_URL=https://photon.komoot.io/api
 TRAVEL_PLACE_DISCOVERY_USER_AGENT=teddy-travel/1.0 (https://map.lafamila.xyz)
 TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS=3
@@ -90,8 +94,13 @@ S3_STATE_SAVE_STRICT=0
 TRAVEL_MEDIA_TEMPORARY_TTL_HOURS=24
 ```
 
-Keep `TRAVEL_OIDC_CLIENT_SECRET`, `AUTH_SERVICE_KEY_ID`, and
-`AUTH_SERVICE_SECRET` in `.env` and never put their values in this document.
+Keep `TRAVEL_OIDC_CLIENT_SECRET`, `AUTH_SERVICE_KEY_ID`,
+`AUTH_SERVICE_SECRET`, and `TRAVEL_TODO_MEMO_ENCRYPTION_KEY` in `.env` and never
+put their values in this document. The memo integration uses the `travel` Auth
+service key and the current user's `service:travel` access token; `map` is only
+the public domain. Todo's production origin is `https://todo.lafamila.xyz`.
+Generate the Fernet key once with the command in `README.md`, back it up as an
+application secret, and keep it stable while encrypted bindings exist.
 The default place-discovery URL is Photon's best-effort public demo and may be
 throttled or unavailable. Single-click reverse address lookup uses the same
 host's sibling `/reverse` endpoint. Those requests have a separate

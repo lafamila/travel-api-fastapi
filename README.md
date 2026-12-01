@@ -42,6 +42,70 @@ credential described in `CLAUDE.md`. The browser stores only the opaque
 `teddy_travel_session` HttpOnly cookie; access tokens, refresh tokens, the OIDC
 client secret, and service credentials remain in this API process.
 
+## Administrative-region Todo memos
+
+Each Auth account can bind one ordinary Todo memo to one administrative region.
+The binding is personal to that account and is never inherited by friends or
+other Travel users. Region keys use
+`ISO3:ADM0|ADM1|ADM2:code`, for example `JPN:ADM2:39212345`; `code` accepts only
+`[A-Za-z0-9._-]`. Travel redeems the Todo link as resource
+`region:<region_key>`, capped at Todo's 255-character resource ID limit.
+
+The browser-facing contract is:
+
+```text
+GET    /api/regions/{region_key}/todo-memo/binding
+POST   /api/regions/{region_key}/todo-memo/binding  {"key":"tmlk_..."}
+DELETE /api/regions/{region_key}/todo-memo/binding?linkId={linkId}
+GET    /api/regions/{region_key}/todo-memo?linkId={linkId}
+PUT    /api/regions/{region_key}/todo-memo?linkId={linkId}  {"content":"...","baseRevision":"..."}
+GET    /api/regions/{region_key}/todo-memo/images/{attachmentId}?linkId={linkId}
+```
+
+Binding GET/POST returns `{"connected":boolean,"linkId":string|null}`. Memo
+GET/PUT returns Todo's `{id,title,content,revision}` contract. POST, PUT, and
+DELETE require `X-Travel-Memo: 1` and an exact `Origin` listed in
+`TRAVEL_TODO_MEMO_TRUSTED_ORIGINS`. All responses are private/no-store and
+`nosniff`; image proxying permits only Todo's documented PNG, JPEG, WebP, and
+GIF content types. Content, image, and detach calls must echo the non-secret
+UUID `linkId` returned by binding GET. A changed binding returns `409` rather than
+switching a stale editor to the replacement memo. POST also returns `409` while
+any binding exists; detach the exact current link before redeeming another key.
+
+Travel uses the current server-held session access token on every Todo call.
+The deployed Auth identity is exactly service key `travel`, audience
+`service:travel`, and OIDC scope `openid profile email service.permission`;
+`map` is only the production domain and is not an Auth service key. Todo checks
+that signed service/account identity and current Todo editor authority on every
+read, write, and image request. Neither `AUTH_SERVICE_KEY_ID` nor a separate
+Todo service credential participates in this flow.
+
+For local development, run the canonical Todo dev-prod API at
+`http://127.0.0.1:20024`, keep the UI on `http://localhost:3043` (or the
+configured `127.0.0.1` origin), and have the dev-only Next rewrite forward its
+same-origin `/api/regions/...` request to FastAPI `:8010`. Production uses
+`TRAVEL_TODO_MEMO_ORIGIN=https://todo.lafamila.xyz` and trusted browser origin
+`https://map.lafamila.xyz`; clients still call same-origin `/api` through the
+Travel gateway.
+
+Generate one persistent Fernet key per deployment and place it only in the API
+`.env`/secret store:
+
+```bash
+.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+Set the result as `TRAVEL_TODO_MEMO_ENCRYPTION_KEY`. The API starts and all
+existing Travel routes remain operable while this value is blank; creating or
+opening memo bindings then fails closed with `503`. Do not rotate or remove a
+configured key until existing encrypted bindings have been migrated or detached.
+
+`DELETE` removes only the exact matching local encrypted binding in Travel. It
+does not revoke the authoritative Todo link. To prevent the credential from
+working and release the Todo resource binding, revoke the link in Todo. A lost
+redeem response or local storage failure likewise requires Todo-side revoke and
+a newly minted key.
+
 At startup the schema is extended idempotently. If legacy places, reviews, or
 courses have no account metadata, the API searches auth for the exact
 `TRAVEL_LEGACY_OWNER_LOGIN_ID` (default `lafamila`) and migrates those rows. A
@@ -212,6 +276,8 @@ NOL before it can be implemented without NOL credentials.
 - Public places are visible only to accepted friends, not to arbitrary users.
 - Courses remain private to their owner; stops may reference own places or an
   accepted friend's public places.
+- Region Todo memo bindings are private to the current account and are never
+  shared through place friendship or visibility.
 - Place deletion is soft: reviews, media, and course stop references remain
   intact. Owners can list/restore their deleted places; superadmins can manage
   all deleted places.

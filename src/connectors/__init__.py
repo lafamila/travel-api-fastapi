@@ -58,6 +58,7 @@ def init_db(
             _create_tables(cursor)
             _create_media_table(cursor)
             _create_import_tables(cursor)
+            _create_region_todo_memo_bindings_table(cursor)
             _extend_existing_tables(cursor)
             _extend_import_tables(cursor)
             cursor.execute(
@@ -290,6 +291,25 @@ def _create_media_table(cursor) -> None:
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             UNIQUE KEY uq_travel_media_object (bucket_name(100), object_key(600)),
             INDEX idx_travel_media_owner_status (owner_account_id, status, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """
+    )
+
+
+def _create_region_todo_memo_bindings_table(cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS travel_region_todo_memo_bindings (
+            account_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            region_key VARCHAR(248) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            todo_link_id VARCHAR(50) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            encrypted_connection_credential BLOB NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (account_id, region_key),
+            UNIQUE KEY uq_region_todo_memo_link (todo_link_id),
+            INDEX idx_region_todo_memo_account (account_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """
     )

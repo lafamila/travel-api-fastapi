@@ -45,6 +45,7 @@ src/
 │   ├── courses.py              # /api/courses — CRUD, export/import
 │   ├── friends.py              # /api/friends — 검색/요청/수락/거절/삭제
 │   ├── imports.py              # /api/imports — 사진 import batch/draft/publish API
+│   ├── region_todo_memo.py     # /api/regions/{region_key}/todo-memo — account-private Todo BFF
 │   ├── session.py              # /api/session — OIDC/session/access application
 │   └── uploads.py              # /api/uploads — S3 미디어 업로드
 ├── schemas.py                  # Pydantic request/response 모델
@@ -58,6 +59,7 @@ src/
 │   ├── import_contract.py      # ZIP/local safety, EXIF normalization, clustering, manifest
 │   ├── import_processor.py     # ExifTool/geocode/organize worker pipeline
 │   ├── import_repository.py    # import batch/job persistence and atomic claims
+│   ├── region_todo_memo.py     # Todo no-redirect client, encrypted binding persistence
 │   └── course_contract.py      # AI-friendly course prompt JSON 계약
 ├── import_worker.py            # `python -m src.import_worker` 별도 worker entrypoint
 └── utils.py
@@ -78,12 +80,13 @@ requirements.txt
 | `friends.py` (`/api/friends`) | `GET /search`, `POST /requests`, `GET /requests/incoming`, `GET /requests/outgoing`, `POST /requests/{id}/accept`, `POST /requests/{id}/reject`, `GET /api/friends`, `DELETE /api/friends/{account_id}` |
 | `uploads.py` (`/api/uploads`) | `POST /api/uploads` |
 | `imports.py` (`/api/imports`) | admin-only batch CRUD, files/process, asset preview/draft, cluster merge/split/draft, manifest/validate/publish |
+| `region_todo_memo.py` (`/api/regions`) | account-private `GET/POST/DELETE /{region_key}/todo-memo/binding`, `GET/PUT /{region_key}/todo-memo`, `GET /{region_key}/todo-memo/images/{attachmentId}`; content/image/delete는 stale editor 차단용 `?linkId=` 필수 |
 
 전용 health 엔드포인트는 없다 (Docker HEALTHCHECK 는 `GET /docs` 사용).
 
 ## DATABASE
 
-`src/connectors/__init__.py` `init_db()` 가 canonical — 기존 travel 테이블과 함께 `travel_import_batches`, `travel_import_assets`, `travel_import_clusters`, `travel_import_review_drafts`, `travel_import_geocode_cache`, `travel_import_jobs`를 idempotent하게 생성한다. `travel_places`는 `expectation` (`ordinary`/`confident`, 기본 `ordinary`)과 `deleted_at` 기반 soft delete를 사용한다. owner가 없는 legacy row는 auth internal account search의 정확한 `lafamila` account로 이관되며, 정확한 계정이 없으면 startup이 명확히 실패한다.
+`src/connectors/__init__.py` `init_db()` 가 canonical — 기존 travel 테이블과 함께 `travel_import_batches`, `travel_import_assets`, `travel_import_clusters`, `travel_import_review_drafts`, `travel_import_geocode_cache`, `travel_import_jobs`, `travel_region_todo_memo_bindings`를 idempotent하게 생성한다. region memo binding은 `(account_id, region_key)`가 primary key이고 Todo connection credential은 Fernet 암호문만 저장한다. `travel_places`는 `expectation` (`ordinary`/`confident`, 기본 `ordinary`)과 `deleted_at` 기반 soft delete를 사용한다. owner가 없는 legacy row는 auth internal account search의 정확한 `lafamila` account로 이관되며, 정확한 계정이 없으면 startup이 명확히 실패한다.
 
 ## DEPENDENCIES (requirements.txt)
 
@@ -110,6 +113,7 @@ docker run --rm --env-file .env travel-api-fastapi python -m src.import_worker
 - `.env.example` 를 기준으로 env shape 를 맞춘다.
 - `AUTH_ISSUER_URL`, `AUTH_API_BASE_URL`, `AUTH_JWKS_URL`, `AUTH_AUDIENCE`, `AUTH_JWKS_CACHE_SECONDS`
 - `TRAVEL_ALLOWED_ORIGINS`, `TRAVEL_WEB_BASE_URL`, `TRAVEL_OIDC_*`, `TRAVEL_SESSION_COOKIE_*`, `TRAVEL_SESSION_MAX_AGE_SECONDS`
+- `TRAVEL_TODO_MEMO_ORIGIN`, `TRAVEL_TODO_MEMO_ENCRYPTION_KEY`, `TRAVEL_TODO_MEMO_TRUSTED_ORIGINS`, `TRAVEL_TODO_MEMO_TIMEOUT_SECONDS` — Todo canonical origin, server-only Fernet key, mutation Origin allowlist, bounded upstream timeout. Auth service key는 `travel`이고 `map`이 아니다.
 - `AUTH_SERVICE_KEY_ID`, `AUTH_SERVICE_SECRET` — auth internal `account.search`, `permission.read` credential. legacy migration과 친구 검색, 신청 상태 확인에 필요.
 - `TRAVEL_LEGACY_OWNER_LOGIN_ID` — legacy row owner exact-match login id (기본 `lafamila`).
 - `TRAVEL_PLACE_DISCOVERY_URL`, `TRAVEL_PLACE_DISCOVERY_USER_AGENT`, `TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS`, `TRAVEL_PLACE_REVERSE_TIMEOUT_SECONDS`, `TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT` — Photon-compatible worldwide explicit-submit search. 단일 장소 클릭의 reverse address는 URL의 `/reverse` sibling과 별도 bounded timeout(기본 8초)을 사용한다. Public demo 기본값은 소규모 사용 전용이며 무가용성/스로틀 가능.
