@@ -145,6 +145,32 @@ Regional candidates use:
 GET /api/places/region-recommendations?lat=...&lng=...&radiusKm=...&areaName=...
 ```
 
+This legacy route keeps its array response, but its NOL candidates now use a
+shared durable snapshot. The envelope routes accept the same query parameters
+and authentication:
+
+```text
+GET  /api/places/region-recommendations/snapshot
+POST /api/places/region-recommendations/refresh
+```
+
+Both return `{places: PlaceDiscoveryResult[], fetchedAt: ISO-UTC, stale:
+boolean}`. Refresh requires `X-Travel-Recommendations: 1`. The server derives a
+canonical key from normalized primary/additional anchors, radius, area name,
+and its NOL provider version; clients do not choose cache IDs. Snapshots are
+public/shared across Travel accounts and remain fresh for 30 days, including a
+successful empty list.
+
+Missing or expired GETs refresh through the existing NOL user/upstream limits
+while bypassing the short process cache. Fresh DB reads spend neither budget.
+Identical refreshes share a DB lease across API workers and replace the full
+candidate array atomically. A failed or partial upstream attempt preserves the
+last successful list and `fetchedAt`; that attempt returns `stale: true`.
+Expired data observes a short failure cooldown before an automatic retry, while
+an explicit refresh may retry immediately and still obeys normal rate limits.
+A failed forced refresh does not make a less-than-30-day snapshot ineligible
+for later normal GETs.
+
 The compatible multi-anchor form repeats `point=lat,lng`:
 
 ```text
@@ -168,8 +194,9 @@ validation on 2026-11-30 confirmed that `lat`/`lon`/`distance` works with
 upstream GraphQL error, so score ranking is reserved for text searches.
 
 `areaName` is optional (2-80 characters). The web client includes an eligible
-area name when a user explicitly selects a region, but omits it on automatic
-map refreshes, where the new viewport determines the anchors and radius.
+area name when a user explicitly selects a region and when it reuses that whole
+small-region query after a pan because the region still fits in view. Focused
+pan/viewport queries omit it and let their anchors and radius define the scope.
 When a name is supplied, the API adds one bounded 20-item score-ranked text
 search for the whole request, merges and deduplicates it with nearby candidates,
 and intentionally does not discard area-name matches outside the search circles.
@@ -185,12 +212,14 @@ anchors even when the highest-scoring station has several nearby results.
 Cold multi-anchor requests run at most three NOL calls concurrently. Every
 actual upstream call consumes the upstream fair-use budget. A worst-case request
 is bounded to five nearby searches, one optional area-name search, and four
-review calls: review resources are split into batches of at most 30. Non-rate
-failures from individual anchors are tolerated when another anchor succeeds;
-area-name and review enrichment remain best effort. Any upstream or local 429 is
-returned as 429 instead of being hidden by partial results. Normalized anchor
-sets have TTL/LRU caching and in-flight coalescing; reordered additional points
-share an entry, while genuinely different point sets do not collide.
+review calls: review resources are split into batches of at most 30. A durable
+refresh is successful only when all requested anchors and optional area/review
+calls complete; partial results never replace a previous good snapshot. Any
+upstream or local 429 remains subject to the existing rate-limit contract.
+Normalized queries also retain the short process TTL/LRU cache and in-flight
+coalescing beneath the 30-day DB snapshot; forced/expired durable refreshes
+bypass that short cache. Reordered additional points share a key, while
+genuinely different point sets do not collide.
 
 Both NOL branches use the same result shape:
 
@@ -215,9 +244,10 @@ CDN links for the square preview and larger photo. Both fields are nullable.
 
 NOL search does not provide a street address, so `address` remains `null`;
 `areaName` is display metadata and must not be promoted to an address. Rating
-and review count are optional. Region results make bounded, best-effort public
-review summary lookups and use them to rank reviewed candidates; candidates
-still return when non-rate-limit review enrichment fails.
+and review count are optional. Region refreshes make bounded public review
+summary lookups and use them to rank reviewed candidates. If that enrichment
+fails, the refresh keeps the prior durable snapshot instead of publishing a
+new partial list.
 
 The anonymous, user-facing search/detail flow was checked again on 2026-12-01.
 `SearchPois("호시노 커피")` returned POI ID

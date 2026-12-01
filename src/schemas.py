@@ -149,6 +149,12 @@ class PlaceDiscoveryResult(BaseModel):
     reviewCount: int | None = Field(default=None, ge=0)
 
 
+class RegionRecommendationSnapshotResponse(BaseModel):
+    places: list[PlaceDiscoveryResult]
+    fetchedAt: str
+    stale: bool
+
+
 class ReverseAddressResponse(BaseModel):
     address: str | None
 

@@ -12,6 +12,7 @@ from ..schemas import (
     GoogleMapsLinkResolution,
     MapLinkResolution,
     PlaceDiscoveryResult,
+    RegionRecommendationSnapshotResponse,
     ReverseAddressResponse,
     ResolveGoogleMapsLinkRequest,
     ResolveMapLinkRequest,
@@ -45,6 +46,9 @@ from ..services.place_discovery import (
     get_nol_place_discovery_service,
     get_place_discovery_service,
     normalize_region_anchors,
+)
+from ..services.region_recommendation_snapshots import (
+    get_region_recommendation_snapshot_service,
 )
 from ..services.storage import is_managed_object_url
 from ..utils import dump_json, generate_id, parse_json_list, to_mysql_datetime
@@ -368,21 +372,139 @@ async def get_region_recommendations(
     point: Annotated[list[str] | None, Query(max_length=4)] = None,
     user: dict = Depends(get_current_user),
 ):
-    area_name = None
-    if areaName is not None:
+    snapshot = await _get_region_recommendation_snapshot(
+        lat=lat,
+        lng=lng,
+        radius_km=radiusKm,
+        area_name=areaName,
+        point=point,
+        user=user,
+        force=False,
+    )
+    return [place.model_copy() for place in snapshot.places]
+
+
+@router.get(
+    "/region-recommendations/snapshot",
+    response_model=RegionRecommendationSnapshotResponse,
+    response_model_exclude_unset=True,
+)
+async def get_region_recommendation_snapshot(
+    lat: Annotated[float, Query(ge=-90, le=90)],
+    lng: Annotated[float, Query(ge=-180, le=180)],
+    radiusKm: Annotated[float, Query(gt=0, le=50)],
+    areaName: Annotated[str | None, Query(min_length=2, max_length=80)] = None,
+    point: Annotated[list[str] | None, Query(max_length=4)] = None,
+    user: dict = Depends(get_current_user),
+):
+    snapshot = await _get_region_recommendation_snapshot(
+        lat=lat,
+        lng=lng,
+        radius_km=radiusKm,
+        area_name=areaName,
+        point=point,
+        user=user,
+        force=False,
+    )
+    return snapshot.response()
+
+
+@router.post(
+    "/region-recommendations/refresh",
+    response_model=RegionRecommendationSnapshotResponse,
+    response_model_exclude_unset=True,
+)
+async def refresh_region_recommendations(
+    request: Request,
+    lat: Annotated[float, Query(ge=-90, le=90)],
+    lng: Annotated[float, Query(ge=-180, le=180)],
+    radiusKm: Annotated[float, Query(gt=0, le=50)],
+    areaName: Annotated[str | None, Query(min_length=2, max_length=80)] = None,
+    point: Annotated[list[str] | None, Query(max_length=4)] = None,
+    user: dict = Depends(get_current_user),
+):
+    if request.headers.get("x-travel-recommendations") != "1":
+        raise HTTPException(
+            status_code=403,
+            detail="X-Travel-Recommendations: 1 is required",
+        )
+    snapshot = await _get_region_recommendation_snapshot(
+        lat=lat,
+        lng=lng,
+        radius_km=radiusKm,
+        area_name=areaName,
+        point=point,
+        user=user,
+        force=True,
+    )
+    return snapshot.response()
+
+
+async def _get_region_recommendation_snapshot(
+    *,
+    lat: float,
+    lng: float,
+    radius_km: float,
+    area_name: str | None,
+    point: list[str] | None,
+    user: dict,
+    force: bool,
+):
+    arguments = _normalize_region_recommendation_arguments(
+        lat=lat,
+        lng=lng,
+        radius_km=radius_km,
+        area_name=area_name,
+        point=point,
+    )
+    arguments["requester_id"] = str(user["account_id"])
+    arguments["force"] = force
+    try:
+        return await get_region_recommendation_snapshot_service().get_snapshot(
+            **arguments
+        )
+    except PlaceDiscoveryRateLimitError as error:
+        raise HTTPException(
+            status_code=429,
+            detail=str(error),
+            headers={"Retry-After": "60"},
+        ) from error
+    except PlaceDiscoveryTimeoutError as error:
+        raise HTTPException(status_code=504, detail=str(error)) from error
+    except PlaceDiscoveryUnavailableError as error:
+        logger.warning("NOL region recommendations failed: %s", error)
+        raise HTTPException(
+            status_code=502,
+            detail="Region recommendations are temporarily unavailable",
+        ) from error
+
+
+def _normalize_region_recommendation_arguments(
+    *,
+    lat: float,
+    lng: float,
+    radius_km: float,
+    area_name: str | None,
+    point: list[str] | None,
+) -> dict:
+    raw_area_name = area_name
+    if raw_area_name is not None:
         if any(
-            ord(character) < 32 or ord(character) == 127 for character in areaName
+            ord(character) < 32 or ord(character) == 127
+            for character in raw_area_name
         ):
             raise HTTPException(
                 status_code=422,
                 detail="areaName contains unsupported characters",
             )
-        area_name = " ".join(areaName.split())
-        if len(area_name) < 2:
+        normalized_area_name = " ".join(raw_area_name.split())
+        if len(normalized_area_name) < 2:
             raise HTTPException(
                 status_code=422,
                 detail="areaName must contain at least 2 characters",
             )
+    else:
+        normalized_area_name = None
     raw_points = point or []
     if len(raw_points) > 4:
         raise HTTPException(
@@ -416,33 +538,15 @@ async def get_region_recommendations(
         anchors = normalize_region_anchors(lat, lng, tuple(parsed_points))
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    try:
-        arguments = {
-            "requester_id": str(user["account_id"]),
-            "latitude": anchors[0][0],
-            "longitude": anchors[0][1],
-            "radius_km": radiusKm,
-            "area_name": area_name,
-        }
-        if len(anchors) > 1:
-            arguments["points"] = anchors[1:]
-        return await get_nol_place_discovery_service().region_recommendations(
-            **arguments,
-        )
-    except PlaceDiscoveryRateLimitError as error:
-        raise HTTPException(
-            status_code=429,
-            detail=str(error),
-            headers={"Retry-After": "60"},
-        ) from error
-    except PlaceDiscoveryTimeoutError as error:
-        raise HTTPException(status_code=504, detail=str(error)) from error
-    except PlaceDiscoveryUnavailableError as error:
-        logger.warning("NOL region recommendations failed: %s", error)
-        raise HTTPException(
-            status_code=502,
-            detail="Region recommendations are temporarily unavailable",
-        ) from error
+    arguments = {
+        "latitude": anchors[0][0],
+        "longitude": anchors[0][1],
+        "radius_km": radius_km,
+        "area_name": normalized_area_name,
+    }
+    if len(anchors) > 1:
+        arguments["points"] = anchors[1:]
+    return arguments
 
 
 @router.post("", response_model=TravelPlace, status_code=status.HTTP_201_CREATED)

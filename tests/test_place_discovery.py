@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from http.client import IncompleteRead
 import json
 import math
@@ -28,6 +29,9 @@ from src.services.place_discovery import (
     PlaceDiscoveryTimeoutError,
     PlaceDiscoveryUnavailableError,
     NolPlaceDiscoveryService,
+)
+from src.services.region_recommendation_snapshots import (
+    RegionRecommendationSnapshot,
 )
 
 
@@ -808,6 +812,28 @@ class NolPlaceDiscoveryServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([result.id for result in results], ["nol:primary"])
 
+    async def test_complete_region_fetch_rejects_partial_anchor_results(self) -> None:
+        def opener(request, *, timeout):
+            body = json.loads(request.data)
+            if body["operationName"] == "GetNolReviewResourceBoards":
+                return _Response(b'{"data":{"mgetNolReviewResourceBoards":[]}}')
+            if body["variables"]["lon"] == "130.2000000":
+                raise socket.timeout()
+            return _Response(
+                json.dumps(_nol_payload(_nol_poi("primary", 31, 130))).encode()
+            )
+
+        with self.assertRaises(PlaceDiscoveryTimeoutError):
+            await _nol_service(opener=opener).region_recommendations(
+                requester_id="account-1",
+                latitude=31,
+                longitude=130,
+                radius_km=30,
+                points=((31, 130.2),),
+                bypass_cache=True,
+                require_complete=True,
+            )
+
     async def test_multi_anchor_rate_limit_is_never_hidden_by_partial_success(
         self,
     ) -> None:
@@ -1020,10 +1046,12 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_region_route_passes_authenticated_account(self) -> None:
         service = AsyncMock()
-        service.region_recommendations.return_value = []
+        service.get_snapshot.return_value = RegionRecommendationSnapshot(
+            places=(), fetched_at=datetime(2026, 1, 1, tzinfo=timezone.utc), stale=False
+        )
 
         with patch(
-            "src.routers.places.get_nol_place_discovery_service",
+            "src.routers.places.get_region_recommendation_snapshot_service",
             return_value=service,
         ):
             result = await get_region_recommendations(
@@ -1035,22 +1063,25 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result, [])
-        service.region_recommendations.assert_awaited_once_with(
+        service.get_snapshot.assert_awaited_once_with(
             requester_id="account-8",
             latitude=31.59,
             longitude=130.55,
             radius_km=5,
             area_name="가고시마",
+            force=False,
         )
 
     async def test_region_route_parses_normalizes_and_deduplicates_points(
         self,
     ) -> None:
         service = AsyncMock()
-        service.region_recommendations.return_value = []
+        service.get_snapshot.return_value = RegionRecommendationSnapshot(
+            places=(), fetched_at=datetime(2026, 1, 1, tzinfo=timezone.utc), stale=False
+        )
 
         with patch(
-            "src.routers.places.get_nol_place_discovery_service",
+            "src.routers.places.get_region_recommendation_snapshot_service",
             return_value=service,
         ):
             await get_region_recommendations(
@@ -1066,13 +1097,14 @@ class PlaceDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 user={"account_id": "account-8"},
             )
 
-        service.region_recommendations.assert_awaited_once_with(
+        service.get_snapshot.assert_awaited_once_with(
             requester_id="account-8",
             latitude=31.59,
             longitude=130.55,
             radius_km=5,
             area_name=None,
             points=((0.0, 0.0),),
+            force=False,
         )
 
     async def test_region_route_rejects_invalid_or_excessive_points(self) -> None:

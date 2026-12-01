@@ -59,6 +59,7 @@ def init_db(
             _create_media_table(cursor)
             _create_import_tables(cursor)
             _create_region_todo_memo_bindings_table(cursor)
+            _create_region_recommendation_snapshots_table(cursor)
             _extend_existing_tables(cursor)
             _extend_import_tables(cursor)
             cursor.execute(
@@ -310,6 +311,25 @@ def _create_region_todo_memo_bindings_table(cursor) -> None:
             PRIMARY KEY (account_id, region_key),
             UNIQUE KEY uq_region_todo_memo_link (todo_link_id),
             INDEX idx_region_todo_memo_account (account_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """
+    )
+
+
+def _create_region_recommendation_snapshots_table(cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS travel_region_recommendation_snapshots (
+            cache_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            provider_version VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            query_json TEXT NOT NULL,
+            places_json LONGTEXT NULL,
+            fetched_at_utc DATETIME(6) NULL,
+            last_failure_at_utc DATETIME(6) NULL,
+            retry_after_utc DATETIME(6) NULL,
+            refresh_owner CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+            refresh_lease_until_utc DATETIME(6) NULL,
+            PRIMARY KEY (cache_key)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """
     )

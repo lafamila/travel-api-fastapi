@@ -60,6 +60,7 @@ src/
 │   ├── import_processor.py     # ExifTool/geocode/organize worker pipeline
 │   ├── import_repository.py    # import batch/job persistence and atomic claims
 │   ├── region_todo_memo.py     # Todo no-redirect client, encrypted binding persistence
+│   ├── region_recommendation_snapshots.py # public NOL DB snapshots + worker lease
 │   └── course_contract.py      # AI-friendly course prompt JSON 계약
 ├── import_worker.py            # `python -m src.import_worker` 별도 worker entrypoint
 └── utils.py
@@ -75,7 +76,7 @@ requirements.txt
 | Router | Routes |
 |--------|--------|
 | `session.py` (`/api/session`) | `POST /oidc/start`, `GET /oidc/callback`, `GET /me`, `POST /logout`, `POST /service-application` |
-| `places.py` (`/api/places`) | authenticated explicit-submit `GET /api/places/discover` (Photon default, NOL opt-in with 20-item offset pages), authenticated single-click Photon `GET /api/places/reverse-address`, authenticated NOL `GET /api/places/region-recommendations` (`radiusKm` max 50, optional wide-area `areaName`), `GET/POST /api/places`, `GET /api/places/deleted`, `GET/PUT/DELETE /api/places/{place_id}`, `POST /api/places/{place_id}/restore`, admin-only `POST /api/places/resolve-map-link`, compatibility `POST /api/places/resolve-google-link`, `POST /api/places/{place_id}/reviews` |
+| `places.py` (`/api/places`) | authenticated explicit-submit `GET /api/places/discover` (Photon default, NOL opt-in), `GET /api/places/reverse-address`, durable public NOL `GET /api/places/region-recommendations` (legacy array), `GET /api/places/region-recommendations/snapshot`, header-gated `POST /api/places/region-recommendations/refresh`, place/review CRUD and map-link routes |
 | `courses.py` (`/api/courses`) | `GET/POST /api/courses`, `GET/DELETE /api/courses/{course_id}`, `POST /api/courses/export`, `POST /api/courses/import` |
 | `friends.py` (`/api/friends`) | `GET /search`, `POST /requests`, `GET /requests/incoming`, `GET /requests/outgoing`, `POST /requests/{id}/accept`, `POST /requests/{id}/reject`, `GET /api/friends`, `DELETE /api/friends/{account_id}` |
 | `uploads.py` (`/api/uploads`) | `POST /api/uploads` |
@@ -86,7 +87,7 @@ requirements.txt
 
 ## DATABASE
 
-`src/connectors/__init__.py` `init_db()` 가 canonical — 기존 travel 테이블과 함께 `travel_import_batches`, `travel_import_assets`, `travel_import_clusters`, `travel_import_review_drafts`, `travel_import_geocode_cache`, `travel_import_jobs`, `travel_region_todo_memo_bindings`를 idempotent하게 생성한다. region memo binding은 `(account_id, region_key)`가 primary key이고 Todo connection credential은 Fernet 암호문만 저장한다. `travel_places`는 `expectation` (`ordinary`/`confident`, 기본 `ordinary`)과 `deleted_at` 기반 soft delete를 사용한다. owner가 없는 legacy row는 auth internal account search의 정확한 `lafamila` account로 이관되며, 정확한 계정이 없으면 startup이 명확히 실패한다.
+`src/connectors/__init__.py` `init_db()` 가 canonical — 기존 travel 테이블과 함께 `travel_import_batches`, `travel_import_assets`, `travel_import_clusters`, `travel_import_review_drafts`, `travel_import_geocode_cache`, `travel_import_jobs`, `travel_region_todo_memo_bindings`, `travel_region_recommendation_snapshots`를 idempotent하게 생성한다. 별도 migration script는 없다. region memo binding은 `(account_id, region_key)`가 primary key이고 Todo connection credential은 Fernet 암호문만 저장한다. region recommendation snapshot은 account 비종속 public NOL 결과와 실제 성공 UTC 시각, refresh lease/failure cooldown만 보관하고 성공 결과를 30일간 재사용한다. `travel_places`는 `expectation` (`ordinary`/`confident`, 기본 `ordinary`)과 `deleted_at` 기반 soft delete를 사용한다. owner가 없는 legacy row는 auth internal account search의 정확한 `lafamila` account로 이관되며, 정확한 계정이 없으면 startup이 명확히 실패한다.
 
 ## DEPENDENCIES (requirements.txt)
 
@@ -117,7 +118,7 @@ docker run --rm --env-file .env travel-api-fastapi python -m src.import_worker
 - `AUTH_SERVICE_KEY_ID`, `AUTH_SERVICE_SECRET` — auth internal `account.search`, `permission.read` credential. legacy migration과 친구 검색, 신청 상태 확인에 필요.
 - `TRAVEL_LEGACY_OWNER_LOGIN_ID` — legacy row owner exact-match login id (기본 `lafamila`).
 - `TRAVEL_PLACE_DISCOVERY_URL`, `TRAVEL_PLACE_DISCOVERY_USER_AGENT`, `TRAVEL_PLACE_DISCOVERY_TIMEOUT_SECONDS`, `TRAVEL_PLACE_REVERSE_TIMEOUT_SECONDS`, `TRAVEL_PLACE_DISCOVERY_RESULT_LIMIT` — Photon-compatible worldwide explicit-submit search. 단일 장소 클릭의 reverse address는 URL의 `/reverse` sibling과 별도 bounded timeout(기본 8초)을 사용한다. Public demo 기본값은 소규모 사용 전용이며 무가용성/스로틀 가능.
-- `TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS`, `TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES`, `TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE`, `TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE` — Photon과 고정 NOL GraphQL provider가 공유하는 프로세스 로컬 fair-use cache/rate bound. NOL keyword page는 20건 고정이며 region nearby/area-name pool도 각각 최대 20건이다.
+- `TRAVEL_PLACE_DISCOVERY_CACHE_TTL_SECONDS`, `TRAVEL_PLACE_DISCOVERY_CACHE_MAX_ENTRIES`, `TRAVEL_PLACE_DISCOVERY_USER_RATE_LIMIT_PER_MINUTE`, `TRAVEL_PLACE_DISCOVERY_UPSTREAM_RATE_LIMIT_PER_MINUTE` — Photon과 NOL provider가 공유하는 기본 900초 프로세스 로컬 cache/fair-use bound. DB-backed region snapshot의 고정 30일 TTL과 별개다. durable snapshot용 신규 env는 없고 table은 `init_db()`가 만든다.
 - `DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME` — shared root MySQL/MariaDB 또는 외부 운영 DB. 로컬 기본 DB 이름은 `travelnote`.
 - `STORAGE_BACKEND` — `localstack`(dev) 또는 `r2`(prod). provider 동작을 명시적으로 분리한다.
 - `S3_ENDPOINT_URL`, `S3_BUCKET_NAME`, `S3_REGION`, `S3_AUTO_CREATE_BUCKET`, `S3_SIGNED_URL_TTL_SECONDS`

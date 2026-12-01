@@ -92,6 +92,10 @@ class PlaceDiscoveryRateLimitError(PlaceDiscoveryError):
     pass
 
 
+class PlaceDiscoveryUserRateLimitError(PlaceDiscoveryRateLimitError):
+    pass
+
+
 class PlaceDiscoveryService:
     def __init__(
         self,
@@ -229,12 +233,14 @@ class PlaceDiscoveryService:
         cache_key: tuple[str, float | None, float | None],
         requester_id: str,
         fetcher: Callable[[], Awaitable[list[PlaceDiscoveryResult]]],
+        bypass_cache: bool = False,
     ) -> list[PlaceDiscoveryResult]:
         now = self._clock()
         self._enforce_user_rate_limit(requester_id, now)
-        cached = self._get_cached(cache_key, now)
-        if cached is not None:
-            return [item.model_copy() for item in cached]
+        if not bypass_cache:
+            cached = self._get_cached(cache_key, now)
+            if cached is not None:
+                return [item.model_copy() for item in cached]
 
         task = self._inflight.get(cache_key)
         if task is None:
@@ -347,7 +353,9 @@ class PlaceDiscoveryService:
         _prune_timestamps(timestamps, now)
         self._user_requests[requester_id] = timestamps
         if len(timestamps) >= self.user_rate_limit_per_minute:
-            raise PlaceDiscoveryRateLimitError("Place discovery rate limit exceeded")
+            raise PlaceDiscoveryUserRateLimitError(
+                "Place discovery rate limit exceeded"
+            )
         timestamps.append(now)
 
     def _enforce_upstream_rate_limit(self, now: float) -> None:
@@ -672,6 +680,8 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         radius_km: float,
         area_name: str | None = None,
         points: tuple[tuple[float, float], ...] = (),
+        bypass_cache: bool = False,
+        require_complete: bool = False,
     ) -> list[PlaceDiscoveryResult]:
         anchors = normalize_region_anchors(latitude, longitude, points)
         if len(anchors) == 1:
@@ -699,10 +709,18 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
                 None,
                 None,
             )
+        if require_complete:
+            cache_key = (f"{cache_key[0]}|complete", cache_key[1], cache_key[2])
         return await self._discover_async_cached(
             cache_key=cache_key,
             requester_id=requester_id,
-            fetcher=lambda: self._fetch_region(anchors, radius_km, area_name),
+            fetcher=lambda: self._fetch_region(
+                anchors,
+                radius_km,
+                area_name,
+                require_complete=require_complete,
+            ),
+            bypass_cache=bypass_cache,
         )
 
     def _fetch_keyword(
@@ -728,6 +746,8 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         anchors: tuple[tuple[float, float], ...],
         radius_km: float,
         area_name: str | None,
+        *,
+        require_complete: bool = False,
     ) -> list[PlaceDiscoveryResult]:
         nearby_outcomes = await asyncio.gather(
             *(
@@ -753,6 +773,8 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
                 combined.setdefault(result.id, result)
         if not payloads:
             raise failures[0]
+        if failures and require_complete:
+            raise failures[0]
 
         if area_name:
             try:
@@ -773,8 +795,9 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
                 )
             except PlaceDiscoveryRateLimitError:
                 raise
-            except PlaceDiscoveryError:
-                pass
+            except PlaceDiscoveryError as error:
+                if require_complete:
+                    raise error
             else:
                 payloads.append(area_payload)
                 for result in area_results:
@@ -787,6 +810,7 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         review_summaries = await self._fetch_review_summaries(
             results,
             resource_types,
+            require_complete=require_complete,
         )
         for result in results:
             summary = review_summaries.get(result.id.removeprefix("nol:"))
@@ -832,6 +856,8 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
         self,
         results: list[PlaceDiscoveryResult],
         resource_types: dict[str, str],
+        *,
+        require_complete: bool = False,
     ) -> dict[str, tuple[int, float | None]]:
         resources = []
         for result in results:
@@ -863,6 +889,8 @@ class NolPlaceDiscoveryService(PlaceDiscoveryService):
             if isinstance(outcome, PlaceDiscoveryRateLimitError):
                 raise outcome
             if isinstance(outcome, PlaceDiscoveryError):
+                if require_complete:
+                    raise outcome
                 continue
             if isinstance(outcome, BaseException):
                 raise outcome
