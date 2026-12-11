@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .services.course_contract import OUTPUT_FORMAT_VERSION
 
@@ -18,6 +18,7 @@ TravelPlaceCategory = Literal[
 ]
 TravelPlaceVisibility = Literal["public", "private"]
 TravelPlaceExpectation = Literal["ordinary", "confident"]
+TravelPlaceSourceProvider = Literal["google", "kakao", "naver", "nol", "photon"]
 
 
 class TravelReview(BaseModel):
@@ -63,6 +64,24 @@ class TravelPlaceBase(BaseModel):
     tags: list[str] = Field(default_factory=list)
     visibility: TravelPlaceVisibility = "public"
     expectation: TravelPlaceExpectation = "ordinary"
+    sourceProvider: TravelPlaceSourceProvider | None = None
+    sourcePlaceId: str | None = Field(default=None, max_length=255)
+
+    @field_validator("sourcePlaceId")
+    @classmethod
+    def normalize_source_place_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
+    @model_validator(mode="after")
+    def validate_source_identity(self):
+        if (self.sourceProvider is None) != (self.sourcePlaceId is None):
+            raise ValueError(
+                "sourceProvider and sourcePlaceId must both be set or both be null"
+            )
+        return self
 
 
 class TravelPlaceCreateRequest(TravelPlaceBase):
@@ -93,6 +112,16 @@ class TravelPlaceUpdateRequest(BaseModel):
     tags: list[str] | None = None
     visibility: TravelPlaceVisibility | None = None
     expectation: TravelPlaceExpectation | None = None
+    sourceProvider: TravelPlaceSourceProvider | None = None
+    sourcePlaceId: str | None = Field(default=None, max_length=255)
+
+    @field_validator("sourcePlaceId")
+    @classmethod
+    def normalize_source_place_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
 
 
 class TravelPlace(TravelPlaceBase):

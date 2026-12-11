@@ -42,6 +42,8 @@ def _place_row(
     *,
     deleted_at: datetime | None = None,
     expectation: str = "confident",
+    source_provider: str | None = None,
+    source_place_id: str | None = None,
 ) -> dict:
     now = datetime(2024, 1, 1, 12, 0, 0)
     return {
@@ -61,6 +63,8 @@ def _place_row(
         "tags_json": "[]",
         "visibility": "public",
         "expectation": expectation,
+        "source_provider": source_provider,
+        "source_place_id": source_place_id,
         "deleted_at": deleted_at,
         "owner_account_id": OWNER["account_id"],
         "owner_login_id": OWNER["login_id"],
@@ -115,6 +119,31 @@ class TravelPlaceSchemaAndMigrationTests(unittest.TestCase):
                 expectation="unknown",
             )
 
+    def test_source_identity_accepts_supported_providers_and_requires_a_pair(
+        self,
+    ) -> None:
+        for provider in ("google", "kakao", "naver", "nol", "photon"):
+            with self.subTest(provider=provider):
+                request = TravelPlaceCreateRequest(
+                    name="Place",
+                    latitude=37.5,
+                    longitude=127.0,
+                    sourceProvider=provider,
+                    sourcePlaceId="  source-1  ",
+                )
+                self.assertEqual(request.sourceProvider, provider)
+                self.assertEqual(request.sourcePlaceId, "source-1")
+
+        for payload in (
+            {"sourceProvider": "google"},
+            {"sourcePlaceId": "source-1"},
+            {"sourceProvider": "unsupported", "sourcePlaceId": "source-1"},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValidationError):
+                TravelPlaceCreateRequest(
+                    name="Place", latitude=37.5, longitude=127.0, **payload
+                )
+
     def test_create_table_and_idempotent_extension_include_lifecycle_fields(
         self,
     ) -> None:
@@ -126,10 +155,18 @@ class TravelPlaceSchemaAndMigrationTests(unittest.TestCase):
             create_place_table,
         )
         self.assertIn("deleted_at DATETIME NULL", create_place_table)
+        self.assertIn("source_provider VARCHAR(20) NULL DEFAULT NULL", create_place_table)
+        self.assertIn(
+            "source_place_id VARCHAR(255) COLLATE utf8mb4_bin NULL DEFAULT NULL",
+            create_place_table,
+        )
+        self.assertIn("source_identity_active TINYINT GENERATED ALWAYS", create_place_table)
+        self.assertIn("UNIQUE KEY uq_place_owner_active_source", create_place_table)
 
         with (
             patch("src.connectors._ensure_column") as ensure_column,
             patch("src.connectors._ensure_index") as ensure_index,
+            patch("src.connectors._ensure_unique_index") as ensure_unique_index,
         ):
             _extend_existing_tables(cursor)
 
@@ -142,11 +179,32 @@ class TravelPlaceSchemaAndMigrationTests(unittest.TestCase):
         ensure_column.assert_any_call(
             cursor, "travel_places", "deleted_at", "DATETIME NULL"
         )
+        ensure_column.assert_any_call(
+            cursor,
+            "travel_places",
+            "source_provider",
+            "VARCHAR(20) NULL DEFAULT NULL",
+        )
+        ensure_column.assert_any_call(
+            cursor,
+            "travel_places",
+            "source_place_id",
+            "VARCHAR(255) COLLATE utf8mb4_bin NULL DEFAULT NULL",
+        )
         ensure_index.assert_any_call(
             cursor,
             "travel_places",
             "idx_place_owner_deleted",
             "owner_account_id, deleted_at",
+        )
+        ensure_unique_index.assert_called_once_with(
+            cursor,
+            "travel_places",
+            "uq_place_owner_active_source",
+            (
+                "owner_account_id, source_provider, source_place_id, "
+                "source_identity_active"
+            ),
         )
 
 
@@ -167,6 +225,8 @@ class TravelPlaceResponseTests(unittest.TestCase):
         result = asyncio.run(places.get_places(user=OWNER))
 
         self.assertEqual(result[0].expectation, "confident")
+        self.assertIsNone(result[0].sourceProvider)
+        self.assertIsNone(result[0].sourcePlaceId)
         self.assertEqual(result[0].reviewCount, 2)
         self.assertIsNone(result[0].deletedAt)
         list_query = cursor.execute.call_args_list[0].args[0]
@@ -337,6 +397,30 @@ class TravelPlaceLifecycleRouteTests(unittest.TestCase):
             )
         )
 
+    @patch("src.routers.places.get_db_connection")
+    def test_restore_rejects_identity_held_by_another_active_place(
+        self, get_db_connection: MagicMock
+    ) -> None:
+        cursor = _mock_connection(get_db_connection)
+        deleted = _place_row(
+            deleted_at=datetime(2024, 2, 1, 10, 30, 0),
+            source_provider="naver",
+            source_place_id="2061355349",
+        )
+        active = _place_row(
+            source_provider="naver", source_place_id="2061355349"
+        )
+        active["id"] = "place-2"
+        cursor.fetchone.side_effect = [deleted, active]
+
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(places.restore_place("place-1", OWNER))
+
+        self.assertEqual(raised.exception.status_code, 409)
+        statements = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("source_provider = %s" in sql for sql in statements))
+        self.assertFalse(any("SET deleted_at = NULL" in sql for sql in statements))
+
     @patch("src.routers.places.cleanup_unreferenced_media")
     @patch("src.routers.places.get_place", new_callable=AsyncMock)
     @patch("src.routers.places.get_db_connection")
@@ -347,7 +431,9 @@ class TravelPlaceLifecycleRouteTests(unittest.TestCase):
         cleanup_unreferenced_media: MagicMock,
     ) -> None:
         cursor = _mock_connection(get_db_connection)
-        cursor.fetchone.return_value = _place_row()
+        cursor.fetchone.return_value = _place_row(
+            source_provider="google", source_place_id="ChIJ-existing"
+        )
         get_place.return_value = "updated"
 
         result = asyncio.run(
@@ -363,8 +449,59 @@ class TravelPlaceLifecycleRouteTests(unittest.TestCase):
         update_query, values = cursor.execute.call_args_list[1].args
         self.assertIn("deleted_at IS NULL", select_query)
         self.assertIn("expectation = %s", update_query)
+        self.assertNotIn("source_provider", update_query)
+        self.assertNotIn("source_place_id", update_query)
         self.assertEqual(values, ["ordinary", "place-1"])
         cleanup_unreferenced_media.assert_called_once_with([])
+
+    @patch("src.routers.places.get_db_connection")
+    def test_update_rejects_identity_held_by_another_active_place(
+        self, get_db_connection: MagicMock
+    ) -> None:
+        cursor = _mock_connection(get_db_connection)
+        current = _place_row()
+        conflict = _place_row(source_provider="kakao", source_place_id="1564616308")
+        conflict["id"] = "place-2"
+        cursor.fetchone.side_effect = [current, conflict]
+
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(
+                places.update_place(
+                    "place-1",
+                    TravelPlaceUpdateRequest(
+                        sourceProvider="kakao", sourcePlaceId="1564616308"
+                    ),
+                    OWNER,
+                )
+            )
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertFalse(
+            any(
+                call.args[0].lstrip().startswith("UPDATE travel_places")
+                for call in cursor.execute.call_args_list
+            )
+        )
+
+    @patch("src.routers.places.get_db_connection")
+    def test_update_requires_both_fields_to_clear_source_identity(
+        self, get_db_connection: MagicMock
+    ) -> None:
+        cursor = _mock_connection(get_db_connection)
+        cursor.fetchone.return_value = _place_row(
+            source_provider="google", source_place_id="ChIJ-existing"
+        )
+
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(
+                places.update_place(
+                    "place-1",
+                    TravelPlaceUpdateRequest(sourceProvider=None),
+                    OWNER,
+                )
+            )
+
+        self.assertEqual(raised.exception.status_code, 422)
 
     @patch("src.routers.places.get_db_connection")
     def test_review_creation_rejects_deleted_place_lookup(
@@ -405,6 +542,87 @@ class TravelPlaceLifecycleRouteTests(unittest.TestCase):
         self.assertEqual(insert_call.args[1][15], "ordinary")
         self.assertEqual(result.expectation, "ordinary")
         self.assertEqual(result.reviewCount, 0)
+
+    @patch("src.routers.places.attach_media")
+    @patch("src.routers.places.generate_id", return_value="unused-place-id")
+    @patch("src.routers.places.get_db_connection")
+    def test_repeated_create_returns_existing_active_owner_place_without_mutation(
+        self,
+        get_db_connection: MagicMock,
+        _generate_id: MagicMock,
+        attach_media: MagicMock,
+    ) -> None:
+        cursor = _mock_connection(get_db_connection)
+        cursor.fetchone.return_value = _place_row(
+            source_provider="naver", source_place_id="2061355349"
+        )
+        cursor.fetchall.return_value = []
+
+        result = asyncio.run(
+            places.create_place(
+                TravelPlaceCreateRequest(
+                    name="Retry payload is ignored",
+                    latitude=37.6,
+                    longitude=127.1,
+                    sourceProvider="naver",
+                    sourcePlaceId="2061355349",
+                ),
+                OWNER,
+            )
+        )
+
+        self.assertEqual(result.id, "place-1")
+        self.assertEqual(result.name, "Place")
+        source_query, values = cursor.execute.call_args_list[0].args
+        self.assertIn("owner_account_id = %s", source_query)
+        self.assertIn("deleted_at IS NULL", source_query)
+        self.assertNotIn("FOR UPDATE", source_query)
+        self.assertEqual(
+            values,
+            [OWNER["account_id"], "naver", "2061355349"],
+        )
+        self.assertFalse(
+            any("INSERT INTO travel_places" in call.args[0] for call in cursor.execute.call_args_list)
+        )
+        attach_media.assert_not_called()
+
+    @patch("src.routers.places.generate_id", return_value="place-2")
+    @patch("src.routers.places.get_db_connection")
+    def test_create_source_lookup_is_owner_scoped(
+        self, get_db_connection: MagicMock, _generate_id: MagicMock
+    ) -> None:
+        cursor = _mock_connection(get_db_connection)
+        created = _place_row(source_provider="nol", source_place_id="nol:poi-1")
+        created.update(
+            id="place-2",
+            owner_account_id=STRANGER["account_id"],
+            owner_login_id=STRANGER["login_id"],
+            owner_name=STRANGER["name"],
+            owner_email=STRANGER["email"],
+        )
+        cursor.fetchone.side_effect = [None, created]
+
+        result = asyncio.run(
+            places.create_place(
+                TravelPlaceCreateRequest(
+                    name="Place",
+                    latitude=37.5,
+                    longitude=127.0,
+                    sourceProvider="nol",
+                    sourcePlaceId="nol:poi-1",
+                ),
+                STRANGER,
+            )
+        )
+
+        self.assertEqual(result.id, "place-2")
+        source_query, values = cursor.execute.call_args_list[0].args
+        self.assertIn("owner_account_id = %s", source_query)
+        self.assertEqual(values[0], STRANGER["account_id"])
+        insert = next(
+            call for call in cursor.execute.call_args_list if "INSERT INTO travel_places" in call.args[0]
+        )
+        self.assertEqual(insert.args[1][16:18], ("nol", "nol:poi-1"))
 
 
 class TravelPlaceActiveReferenceTests(unittest.TestCase):

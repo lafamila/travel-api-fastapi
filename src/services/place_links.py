@@ -7,9 +7,13 @@ import subprocess
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Literal
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
-from .google_maps_links import crawl_google_maps_place, parse_google_maps_url
+from .google_maps_links import (
+    crawl_google_maps_place,
+    extract_google_maps_place_target,
+    parse_google_maps_url,
+)
 
 MapProvider = Literal["google", "kakao", "naver"]
 
@@ -344,8 +348,8 @@ def _extract_place_id(url: str, provider: MapProvider) -> str:
 
 
 def _extract_google_place_id(url: str) -> str | None:
-    match = re.search(r"!1s([^!]+)", unquote(url))
-    return match.group(1) if match else None
+    target = extract_google_maps_place_target(url)
+    return target.source_place_id if target else None
 
 
 def _split_kakao_title(title: str) -> tuple[str, str | None]:

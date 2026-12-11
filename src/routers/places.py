@@ -5,6 +5,7 @@ import math
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pymysql.err import IntegrityError
 
 from ..auth_utils import get_current_user, require_admin
 from ..connectors import get_db_connection
@@ -61,7 +62,7 @@ PLACE_COLUMNS = """
     opening_hours, special_notes, cover_image_url, photo_urls_json,
     cover_media_id, photo_media_ids_json, tags_json,
     owner_account_id, owner_login_id, owner_name, owner_email, visibility,
-    expectation, deleted_at, created_at, updated_at
+    expectation, source_provider, source_place_id, deleted_at, created_at, updated_at
 """
 REVIEW_COLUMNS = """
     id, place_id, rating, headline, body, visited_at, photo_urls_json,
@@ -69,6 +70,9 @@ REVIEW_COLUMNS = """
     author_account_id, author_login_id, author_name, author_email,
     created_at, updated_at
 """
+SOURCE_IDENTITY_CONFLICT_DETAIL = (
+    "An active place already uses this source identity for the owner"
+)
 
 
 def _validate_external_urls(urls: list[str | None]) -> None:
@@ -140,6 +144,8 @@ def _map_place(
         tags=parse_json_list(row.get("tags_json")),
         visibility=row["visibility"],
         expectation=row.get("expectation") or "ordinary",
+        sourceProvider=row.get("source_provider"),
+        sourcePlaceId=row.get("source_place_id"),
         ownerAccountId=row["owner_account_id"],
         ownerLoginId=row["owner_login_id"],
         ownerName=row["owner_name"],
@@ -152,6 +158,62 @@ def _map_place(
         updatedAt=row["updated_at"].isoformat(),
         reviews=reviews or [],
     )
+
+
+def _validate_source_identity(
+    source_provider: str | None, source_place_id: str | None
+) -> None:
+    if (source_provider is None) != (source_place_id is None):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "sourceProvider and sourcePlaceId must both be set or both be null"
+            ),
+        )
+
+
+def _find_active_place_by_source(
+    cursor,
+    *,
+    owner_account_id: str,
+    source_provider: str | None,
+    source_place_id: str | None,
+    exclude_place_id: str | None = None,
+    for_update: bool = False,
+) -> dict | None:
+    if source_provider is None or source_place_id is None:
+        return None
+    conditions = [
+        "owner_account_id = %s",
+        "source_provider = %s",
+        "source_place_id = %s",
+        "deleted_at IS NULL",
+    ]
+    values = [owner_account_id, source_provider, source_place_id]
+    if exclude_place_id is not None:
+        conditions.append("id <> %s")
+        values.append(exclude_place_id)
+    cursor.execute(
+        f"SELECT {PLACE_COLUMNS} FROM travel_places "
+        f"WHERE {' AND '.join(conditions)} LIMIT 1"
+        + (" FOR UPDATE" if for_update else ""),
+        values,
+    )
+    return cursor.fetchone()
+
+
+def _map_create_response(row: dict, cursor) -> TravelPlace:
+    review_media_ids, review_counts = _review_metadata_by_place(cursor, [row["id"]])
+    return _map_place(
+        row,
+        cursor,
+        review_media_ids=review_media_ids.get(row["id"], set()),
+        review_count=review_counts.get(row["id"], 0),
+    )
+
+
+def _is_duplicate_key(error: IntegrityError) -> bool:
+    return bool(error.args and error.args[0] == 1062)
 
 
 def _review_metadata_by_place(
@@ -555,52 +617,81 @@ async def create_place(
     user: dict = Depends(get_current_user),
 ):
     _validate_external_urls([data.coverImageUrl, *data.photoUrls])
+    _validate_source_identity(data.sourceProvider, data.sourcePlaceId)
     place_id = generate_id("place")
-    with get_db_connection() as connection:
-        with connection.cursor() as cursor:
-            photo_media_ids = attach_media(cursor, data.photoMediaIds, user)
-            cover_media_id = data.coverMediaId
-            if cover_media_id:
-                attach_media(cursor, [cover_media_id], user)
-            cursor.execute(
-                """
-                INSERT INTO travel_places (
-                    id, name, category, latitude, longitude, address, description,
-                    opening_hours, special_notes, cover_image_url,
-                    photo_urls_json, cover_media_id, photo_media_ids_json,
-                    tags_json, visibility, expectation,
-                    owner_account_id, owner_login_id, owner_name, owner_email
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                          %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    place_id,
-                    data.name,
-                    data.category,
-                    data.latitude,
-                    data.longitude,
-                    data.address,
-                    data.description,
-                    data.openingHours,
-                    data.specialNotes,
-                    data.coverImageUrl,
-                    dump_json(data.photoUrls),
-                    cover_media_id,
-                    dump_json(photo_media_ids),
-                    dump_json(data.tags),
-                    data.visibility,
-                    data.expectation,
-                    user["account_id"],
-                    user["login_id"],
-                    user["name"],
-                    user.get("email"),
-                ),
-            )
-            cursor.execute(
-                f"SELECT {PLACE_COLUMNS} FROM travel_places WHERE id = %s",
-                (place_id,),
-            )
-            return _map_place(cursor.fetchone(), cursor, review_count=0)
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                existing = _find_active_place_by_source(
+                    cursor,
+                    owner_account_id=user["account_id"],
+                    source_provider=data.sourceProvider,
+                    source_place_id=data.sourcePlaceId,
+                )
+                if existing:
+                    return _map_create_response(existing, cursor)
+
+                photo_media_ids = attach_media(cursor, data.photoMediaIds, user)
+                cover_media_id = data.coverMediaId
+                if cover_media_id:
+                    attach_media(cursor, [cover_media_id], user)
+                cursor.execute(
+                    """
+                    INSERT INTO travel_places (
+                        id, name, category, latitude, longitude, address, description,
+                        opening_hours, special_notes, cover_image_url,
+                        photo_urls_json, cover_media_id, photo_media_ids_json,
+                        tags_json, visibility, expectation,
+                        source_provider, source_place_id,
+                        owner_account_id, owner_login_id, owner_name, owner_email
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                              %s, %s)
+                    """,
+                    (
+                        place_id,
+                        data.name,
+                        data.category,
+                        data.latitude,
+                        data.longitude,
+                        data.address,
+                        data.description,
+                        data.openingHours,
+                        data.specialNotes,
+                        data.coverImageUrl,
+                        dump_json(data.photoUrls),
+                        cover_media_id,
+                        dump_json(photo_media_ids),
+                        dump_json(data.tags),
+                        data.visibility,
+                        data.expectation,
+                        data.sourceProvider,
+                        data.sourcePlaceId,
+                        user["account_id"],
+                        user["login_id"],
+                        user["name"],
+                        user.get("email"),
+                    ),
+                )
+                cursor.execute(
+                    f"SELECT {PLACE_COLUMNS} FROM travel_places WHERE id = %s",
+                    (place_id,),
+                )
+                return _map_place(cursor.fetchone(), cursor, review_count=0)
+    except IntegrityError as error:
+        if not _is_duplicate_key(error):
+            raise
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                existing = _find_active_place_by_source(
+                    cursor,
+                    owner_account_id=user["account_id"],
+                    source_provider=data.sourceProvider,
+                    source_place_id=data.sourcePlaceId,
+                )
+                if existing:
+                    return _map_create_response(existing, cursor)
+        raise
 
 
 async def _resolve_place_link(data_url: str, request: Request) -> PlaceLinkResult:
@@ -765,6 +856,8 @@ async def update_place(
         "tags": "tags_json",
         "visibility": "visibility",
         "expectation": "expectation",
+        "sourceProvider": "source_provider",
+        "sourcePlaceId": "source_place_id",
     }
     removed_media_ids: list[str] = []
     with get_db_connection() as connection:
@@ -781,6 +874,27 @@ async def update_place(
                 raise HTTPException(
                     status_code=403, detail="Place owner access required"
                 )
+            next_source_provider = update_fields.get(
+                "sourceProvider", row.get("source_provider")
+            )
+            next_source_place_id = update_fields.get(
+                "sourcePlaceId", row.get("source_place_id")
+            )
+            _validate_source_identity(next_source_provider, next_source_place_id)
+            if {"sourceProvider", "sourcePlaceId"} & update_fields.keys():
+                existing = _find_active_place_by_source(
+                    cursor,
+                    owner_account_id=row["owner_account_id"],
+                    source_provider=next_source_provider,
+                    source_place_id=next_source_place_id,
+                    exclude_place_id=place_id,
+                    for_update=True,
+                )
+                if existing:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=SOURCE_IDENTITY_CONFLICT_DETAIL,
+                    )
             old_media_ids = {
                 item
                 for item in (
@@ -805,11 +919,19 @@ async def update_place(
                     else value
                 )
             values.append(place_id)
-            cursor.execute(
-                f"UPDATE travel_places SET {', '.join(clauses)} "
-                "WHERE id = %s AND deleted_at IS NULL",
-                values,
-            )
+            try:
+                cursor.execute(
+                    f"UPDATE travel_places SET {', '.join(clauses)} "
+                    "WHERE id = %s AND deleted_at IS NULL",
+                    values,
+                )
+            except IntegrityError as error:
+                if not _is_duplicate_key(error):
+                    raise
+                raise HTTPException(
+                    status_code=409,
+                    detail=SOURCE_IDENTITY_CONFLICT_DETAIL,
+                ) from error
             next_cover = update_fields.get("coverMediaId", row.get("cover_media_id"))
             next_photos = update_fields.get(
                 "photoMediaIds",
@@ -870,11 +992,32 @@ async def restore_place(
                 raise HTTPException(
                     status_code=403, detail="Place owner access required"
                 )
-            cursor.execute(
-                "UPDATE travel_places SET deleted_at = NULL "
-                "WHERE id = %s AND deleted_at IS NOT NULL",
-                (place_id,),
+            existing = _find_active_place_by_source(
+                cursor,
+                owner_account_id=row["owner_account_id"],
+                source_provider=row.get("source_provider"),
+                source_place_id=row.get("source_place_id"),
+                exclude_place_id=place_id,
+                for_update=True,
             )
+            if existing:
+                raise HTTPException(
+                    status_code=409,
+                    detail=SOURCE_IDENTITY_CONFLICT_DETAIL,
+                )
+            try:
+                cursor.execute(
+                    "UPDATE travel_places SET deleted_at = NULL "
+                    "WHERE id = %s AND deleted_at IS NOT NULL",
+                    (place_id,),
+                )
+            except IntegrityError as error:
+                if not _is_duplicate_key(error):
+                    raise
+                raise HTTPException(
+                    status_code=409,
+                    detail=SOURCE_IDENTITY_CONFLICT_DETAIL,
+                ) from error
     return await get_place(place_id, user)
 
 

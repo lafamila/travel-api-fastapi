@@ -121,6 +121,35 @@ docker run --rm \
   sh -c 'nc -vz host.docker.internal 33306'
 ```
 
+## Database Startup Migration
+
+The API runs `init_db()` before accepting requests. The place source-identity
+migration is idempotent and adds nullable `source_provider` and
+`source_place_id` columns, a generated active marker, and the owner-scoped
+unique index `uq_place_owner_active_source`. Existing rows and photo-import
+rows remain `NULL/NULL`; deployment does not infer an identity from coordinates,
+addresses, names, or import map links.
+
+The generated marker participates in uniqueness only while `deleted_at IS
+NULL`. Multiple deleted historical rows may retain one provider identity, but
+only one can be active per owner. Re-running the same image is safe because the
+column and index checks are repeatable. No standalone SQL migration or manual
+backfill should be run.
+
+Before replacing the API container, take the normal MariaDB backup and deploy
+the API image before clients begin sending source identity. After startup,
+verify the process stayed healthy and inspect the installed shape without
+changing data:
+
+```sql
+SHOW COLUMNS FROM travel_places LIKE 'source_%';
+SHOW INDEX FROM travel_places WHERE Key_name = 'uq_place_owner_active_source';
+```
+
+Do not populate identity for old rows by coordinate proximity. Distinct
+businesses can share a building, and only a provider-issued ID supplied by the
+save flow is authoritative.
+
 ## Build Images
 
 Build the API image.

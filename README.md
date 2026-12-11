@@ -112,6 +112,38 @@ courses have no account metadata, the API searches auth for the exact
 missing or non-unique exact account match fails startup instead of assigning
 legacy data to the wrong owner.
 
+## Stored place source identity
+
+Place create, read, and update payloads include nullable `sourceProvider` and
+`sourcePlaceId` fields. Supported providers are `google`, `kakao`, `naver`,
+`nol`, and `photon`. Supply both fields together, or leave both `null`:
+
+```json
+{
+  "name": "Saved place",
+  "latitude": 37.5,
+  "longitude": 127.0,
+  "sourceProvider": "naver",
+  "sourcePlaceId": "2061355349"
+}
+```
+
+Source identity is scoped to the owning Auth account. Repeating a create for
+the same active `(owner, sourceProvider, sourcePlaceId)` returns the existing
+canonical place without applying the retry payload or attaching its media.
+Another owner may save the same provider place independently. Updates that
+omit the two fields preserve the stored identity; clearing identity requires
+setting both fields to `null`.
+
+Soft deletion releases the active identity, so a later create makes a new
+active row rather than silently restoring deleted history. Restoring or
+updating a row to an identity already held by another active place for that
+owner returns `409`. Places without source identity remain distinct even when
+their coordinates or addresses match; this API never deduplicates by proximity
+and never invents or backfills provider IDs. Legacy rows and photo-import
+creates default to `sourceProvider=null` and `sourcePlaceId=null`, while import
+merges leave any existing stored identity unchanged.
+
 ## Place discovery
 
 All discovery routes require an authenticated Travel session. Photon remains

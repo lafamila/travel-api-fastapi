@@ -158,13 +158,28 @@ def _create_tables(cursor) -> None:
             owner_email VARCHAR(320) NULL,
             visibility VARCHAR(20) NOT NULL DEFAULT 'public',
             expectation ENUM('ordinary', 'confident') NOT NULL DEFAULT 'ordinary',
+            source_provider VARCHAR(20) NULL DEFAULT NULL,
+            source_place_id VARCHAR(255) COLLATE utf8mb4_bin NULL DEFAULT NULL,
             deleted_at DATETIME NULL,
+            source_identity_active TINYINT GENERATED ALWAYS AS (
+                CASE
+                    WHEN deleted_at IS NULL
+                     AND source_provider IS NOT NULL
+                     AND source_place_id IS NOT NULL
+                    THEN 1
+                    ELSE NULL
+                END
+            ) STORED,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             INDEX idx_place_coordinates (latitude, longitude),
             INDEX idx_place_category (category),
             INDEX idx_place_owner_visibility (owner_account_id, visibility),
-            INDEX idx_place_owner_deleted (owner_account_id, deleted_at)
+            INDEX idx_place_owner_deleted (owner_account_id, deleted_at),
+            UNIQUE KEY uq_place_owner_active_source (
+                owner_account_id, source_provider, source_place_id,
+                source_identity_active
+            )
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """
     )
@@ -346,7 +361,16 @@ def _extend_existing_tables(cursor) -> None:
             "expectation": (
                 "ENUM('ordinary', 'confident') NOT NULL DEFAULT 'ordinary'"
             ),
+            "source_provider": "VARCHAR(20) NULL DEFAULT NULL",
+            "source_place_id": (
+                "VARCHAR(255) COLLATE utf8mb4_bin NULL DEFAULT NULL"
+            ),
             "deleted_at": "DATETIME NULL",
+            "source_identity_active": (
+                "TINYINT GENERATED ALWAYS AS (CASE WHEN deleted_at IS NULL "
+                "AND source_provider IS NOT NULL AND source_place_id IS NOT NULL "
+                "THEN 1 ELSE NULL END) STORED"
+            ),
             "cover_media_id": "VARCHAR(50) NULL",
             "photo_media_ids_json": "LONGTEXT NULL",
         },
@@ -378,6 +402,15 @@ def _extend_existing_tables(cursor) -> None:
         "travel_places",
         "idx_place_owner_deleted",
         "owner_account_id, deleted_at",
+    )
+    _ensure_unique_index(
+        cursor,
+        "travel_places",
+        "uq_place_owner_active_source",
+        (
+            "owner_account_id, source_provider, source_place_id, "
+            "source_identity_active"
+        ),
     )
     _ensure_index(
         cursor, "travel_place_reviews", "idx_review_author", "author_account_id"
@@ -697,6 +730,22 @@ def _ensure_index(cursor, table: str, index: str, columns: str) -> None:
     if cursor.fetchone()["count"] == 0:
         cursor.execute(
             f"CREATE INDEX {_quote_identifier(index)} "
+            f"ON {_quote_identifier(table)} ({columns})"
+        )
+
+
+def _ensure_unique_index(cursor, table: str, index: str, columns: str) -> None:
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS count
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND INDEX_NAME = %s
+        """,
+        (DB_CONFIG["database"], table, index),
+    )
+    if cursor.fetchone()["count"] == 0:
+        cursor.execute(
+            f"CREATE UNIQUE INDEX {_quote_identifier(index)} "
             f"ON {_quote_identifier(table)} ({columns})"
         )
 

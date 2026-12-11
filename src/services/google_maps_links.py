@@ -8,6 +8,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
+_COORDINATE_VALUE_PATTERN = re.compile(r"-?\d+(?:\.\d+)?")
+_DATA_TOKEN_PATTERN = re.compile(r"!(\d{1,3})([a-z])([^!]*)")
+_GOOGLE_FEATURE_ID_PATTERN = re.compile(
+    r"(?:0x[0-9a-f]+:0x[0-9a-f]+|ChIJ[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
 
 # ─── DOM Selectors (using aria-label and data-item-id for stability) ─────────
 # These rely on accessibility attributes, not CSS class names.
@@ -21,6 +28,20 @@ class GoogleMapsLinkParseResult:
     query_text: str | None
     latitude: float | None
     longitude: float | None
+
+
+@dataclass(frozen=True)
+class GoogleMapsPlaceTarget:
+    latitude: float
+    longitude: float
+    source_place_id: str | None
+
+
+@dataclass(frozen=True)
+class _GoogleMapsDataToken:
+    field: int
+    value_type: str
+    value: str
 
 
 def parse_google_maps_url(url: str) -> GoogleMapsLinkParseResult:
@@ -51,22 +72,22 @@ def parse_google_maps_url(url: str) -> GoogleMapsLinkParseResult:
 def _extract_coordinates(
     url: str, query: dict[str, list[str]]
 ) -> tuple[float | None, float | None]:
-    decoded_url = unquote(url)
-    coordinate_patterns = (
-        # Maps viewport/place URLs: /@37.123,127.456,17z
-        r"@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)",
-        # Place data URLs produced by maps.app.goo.gl redirects:
-        # /data=...!3d37.123!4d127.456...
-        r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)",
-    )
-    for pattern in coordinate_patterns:
-        match = re.search(pattern, decoded_url)
-        if match:
-            coordinates = (float(match.group(1)), float(match.group(2)))
-            if _coordinates_are_valid(*coordinates):
-                return coordinates
+    place_target = extract_google_maps_place_target(url)
+    if place_target:
+        return place_target.latitude, place_target.longitude
 
-    for key in ("ll", "center"):
+    decoded_url = unquote(url)
+    # A /@ pair is the viewport or the only coordinate in coordinate-only URLs.
+    camera_match = re.search(
+        r"@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)",
+        decoded_url,
+    )
+    if camera_match:
+        coordinates = (float(camera_match.group(1)), float(camera_match.group(2)))
+        if _coordinates_are_valid(*coordinates):
+            return coordinates
+
+    for key in ("ll", "center", "q", "query"):
         values = query.get(key)
         if not values:
             continue
@@ -80,6 +101,89 @@ def _extract_coordinates(
                 return coordinates
 
     return None, None
+
+
+def extract_google_maps_place_target(url: str) -> GoogleMapsPlaceTarget | None:
+    """Return coordinates and ID from a Google place target data group.
+
+    Google place redirects may put viewport coordinates in ``/@`` and unrelated
+    route/building fields in ``data=``. A place target is the explicit
+    ``!8m2!3d<lat>!4d<lng>`` group; its nearest preceding ``!1s`` field is the
+    POI feature ID. Building IDs use ``!5s`` and are intentionally ignored.
+    """
+    tokens = _parse_data_tokens(url)
+    fallback: GoogleMapsPlaceTarget | None = None
+
+    for index, token in enumerate(tokens):
+        if (token.field, token.value_type, token.value) != (8, "m", "2"):
+            continue
+        if index + 2 >= len(tokens):
+            continue
+
+        latitude_token = tokens[index + 1]
+        longitude_token = tokens[index + 2]
+        if (latitude_token.field, latitude_token.value_type) != (3, "d"):
+            continue
+        if (longitude_token.field, longitude_token.value_type) != (4, "d"):
+            continue
+
+        coordinates = _parse_coordinate_pair(
+            latitude_token.value,
+            longitude_token.value,
+        )
+        if not coordinates:
+            continue
+
+        target = GoogleMapsPlaceTarget(
+            latitude=coordinates[0],
+            longitude=coordinates[1],
+            source_place_id=_find_associated_feature_id(tokens, index),
+        )
+        if target.source_place_id:
+            return target
+        if fallback is None:
+            fallback = target
+
+    return fallback
+
+
+def _parse_data_tokens(url: str) -> list[_GoogleMapsDataToken]:
+    parsed = urlparse(url)
+    path = unquote(parsed.path)
+    if "/dir/" in path:
+        return []  # A route can carry multiple endpoints, not a single target POI.
+    _, separator, data = path.partition("/data=")
+    if not separator:
+        data = next(iter(parse_qs(parsed.query).get("data", [])), "")
+    return [
+        _GoogleMapsDataToken(int(field), value_type, value)
+        for field, value_type, value in _DATA_TOKEN_PATTERN.findall(data)
+    ]
+
+
+def _parse_coordinate_pair(
+    latitude_value: str,
+    longitude_value: str,
+) -> tuple[float, float] | None:
+    if not _COORDINATE_VALUE_PATTERN.fullmatch(latitude_value):
+        return None
+    if not _COORDINATE_VALUE_PATTERN.fullmatch(longitude_value):
+        return None
+    coordinates = (float(latitude_value), float(longitude_value))
+    return coordinates if _coordinates_are_valid(*coordinates) else None
+
+
+def _find_associated_feature_id(
+    tokens: list[_GoogleMapsDataToken], coordinate_index: int
+) -> str | None:
+    for token in reversed(tokens[:coordinate_index]):
+        if (token.field, token.value_type) == (1, "s"):
+            if _GOOGLE_FEATURE_ID_PATTERN.fullmatch(token.value):
+                return token.value
+            return None
+        if (token.field, token.value_type, token.value) == (8, "m", "2"):
+            return None
+    return None
 
 
 def _coordinates_are_valid(latitude: float, longitude: float) -> bool:
